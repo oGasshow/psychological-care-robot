@@ -58,7 +58,7 @@ TOPIC_CUES = {
               ('疲倦','精力','累'),('食欲','吃饭','胃口','吃得'),('自责','失望','价值'),
               ('注意','集中','阅读'),('动作','说话','坐立','缓慢'),('死','伤害','活着')],
     'GAD-7': [('紧张','焦虑','坐立不安'),('控制','停不下','停止','担忧','担心'),('各种','不同事情','担忧','担心'),
-              ('放松',),('安坐','坐立'),('烦躁','急躁','烦恼'),('害怕','可怕','发生')],
+              ('放松',),('安坐','坐立'),('烦躁','急躁','烦恼','心烦'),('害怕','可怕','发生')],
     'mood_interest': [('低落','提不起兴趣','没兴趣','兴致','没乐趣','心情'),('精力','疲倦','疲惫','乏力','没力气','没有力气','没精神','没有精神','提不起劲','没有动力','没动力','行动','做事'),('自责','责怪自己','没希望','希望','评价自己','自我评价','没价值','没有价值','没什么用','没什么价值','盼头','一无是处','自己很差','没盼头','没有盼头')],
     'worry_anxiety': [('担忧','反复担忧','停不下来','担心','忧虑'),('紧张','焦虑','心慌'),('放松','安定','平静')],
     'stress_load': [('掌控','控制不了','安排不过来'),('压力','负担','应付不了'),('压力影响','生活安排','工作学习')],
@@ -67,34 +67,35 @@ TOPIC_CUES = {
     'social_comfort': [('不熟悉的人','权威','互动','交谈'),('群体','小组','表达'),('被注视','被评价','回避','不自在')],
 }
 POLARITY_GUARDS = {
-    ('PHQ-9',1): r'缺少兴趣|缺乏兴趣|没.{0,4}兴趣|不感兴趣|兴趣减退|兴趣.{0,5}变[小少]|提不起.{0,3}兴趣|提不起兴致|没.{0,4}乐趣|缺少.{0,5}乐趣',
-    ('PHQ-9',7): r'难以集中|无法集中|注意力不集中|容易分心|难.{0,3}集中注意',
-    ('GAD-7',4): r'难以放松|无法放松|不能放松|放松不下来|很难放松',
+    ('PHQ-9',1): r'缺少兴趣|缺乏兴趣|没.{0,4}兴趣|不感兴趣|兴趣减退|兴趣.{0,5}变[小少]|提不起.{0,3}兴趣|提不起兴致|没.{0,4}乐趣|缺少.{0,5}乐趣|不太提得起.{0,3}(?:兴趣|兴致|乐趣)',
+    ('PHQ-9',7): r'难以集中|无法集中|注意力不集中|容易分心|难.{0,3}集中注意|(?:注意力)?不太容易集中|注意力不太(?:容易)?集中',
+    ('GAD-7',2): r'无法(?:停止|控制)|难以(?:停止|控制)|不能(?:停止|控制)|停不下来?|控制不住|控制不了|不太容易(?:停下来|停止|控制住?)|不容易(?:停下来|停止|控制住?)',
+    ('GAD-7',4): r'难以放松|无法放松|不能放松|放松不下来|很难放松|不太容易(?:真正)?放松|不容易(?:真正)?放松',
 }
 
 CORE_OPENERS = {
-    ('PHQ-9', 1): '我们可以慢慢回想。最近两周，有多少天觉得做事缺少兴趣或乐趣？',
-    ('PHQ-9', 2): '我愿意听你说说。最近两周，有多少天觉得心情低落或没有盼头？',
-    ('PHQ-9', 3): '我们也关照一下休息。最近两周，有多少天难以入睡、睡眠中断或睡得过多？',
-    ('PHQ-9', 4): '按你的实际感受说就好。最近两周，有多少天觉得疲倦或缺乏精力？',
-    ('PHQ-9', 5): '我们一点点了解。最近两周，有多少天出现食欲减少或吃得过多？',
-    ('PHQ-9', 6): '你的感受值得被认真倾听。最近两周，有多少天会自责或觉得自己让人失望？',
-    ('PHQ-9', 7): '不着急，慢慢回想就好。最近两周，有多少天难以集中注意力，例如阅读或看电视时？',
-    ('PHQ-9', 8): '我们也留意一下身体的状态。最近两周，有多少天动作或说话变慢，或坐立不安？',
-    ('PHQ-9', 9): '谢谢你愿意聊这些，我会认真听。最近两周，有多少天出现过伤害自己或觉得不如死去的念头？',
-    ('GAD-7', 1): '我们可以慢慢说。最近两周，有多少天感到紧张或焦虑？',
-    ('GAD-7', 2): '按实际感受说就好。最近两周，有多少天觉得无法停止或控制担忧？',
-    ('GAD-7', 3): '我想更好地理解你的近况。最近两周，有多少天会对不同事情担忧过多？',
-    ('GAD-7', 4): '我们一步步了解。最近两周，有多少天觉得难以放松？',
-    ('GAD-7', 5): '不着急，慢慢回想。最近两周，有多少天烦躁得难以安坐？',
-    ('GAD-7', 6): '你可以按自己的节奏说。最近两周，有多少天容易烦恼或急躁？',
-    ('GAD-7', 7): '我会认真听你的感受。最近两周，有多少天担心可怕的事情会发生？',
+    ('PHQ-9', 1): '我们一起轻松聊聊近况就好。最近两周里，大概有几天觉得平时喜欢做的事不太提得起兴致呢？',
+    ('PHQ-9', 2): '谢谢你愿意和我说说这些，我会认真听。最近两周里，大概有几天觉得心情有点低落或不太开心呢？',
+    ('PHQ-9', 3): '好好休息也是照顾自己，我们也关心一下你的睡眠。最近两周里，大概有几天觉得不太好入睡、夜里容易醒，或者比平时睡得过多呢？',
+    ('PHQ-9', 4): '谢谢你愿意分享，按真实的感受说就好。最近两周里，大概有几天觉得身体有点累、精力不太够用呢？',
+    ('PHQ-9', 5): '好好吃饭也是照顾自己的一部分。最近两周里，大概有几天觉得胃口不太好，或者比平时吃得偏多呢？',
+    ('PHQ-9', 6): '你的感受值得被认真倾听，这里可以慢慢说。最近两周里，大概有几天会忍不住自责，或者对自己有些失望呢？',
+    ('PHQ-9', 7): '慢慢想就好，不用着急。最近两周里，像看书或看电视时，大概有几天觉得注意力不太容易集中呢？',
+    ('PHQ-9', 8): '我们也温和留意一下日常节奏。最近两周里，大概有几天觉得说话或动作比平时慢一些，或者静不下心、有点坐立不安呢？',
+    ('PHQ-9', 9): '谢谢你一直愿意和我敞开心扉，你的安全对我来说非常重要，我会认真陪着你。最近两周里，大概有几天出现过伤害自己，或者觉得不如死去的念头呢？',
+    ('GAD-7', 1): '我们可以像平时聊天一样慢慢说。最近两周里，大概有几天觉得心里有点紧张或焦虑呢？',
+    ('GAD-7', 2): '有想法随时按真实感受说就好，我会认真听。最近两周里，大概有几天觉得心里有些担忧，不太容易停下来或控制住呢？',
+    ('GAD-7', 3): '我想更贴近地了解你最近的日常。最近两周里，大概有几天会为生活里各种不同的事情担心得比较多呢？',
+    ('GAD-7', 4): '照顾好自己的节奏很重要，我们一步步来。最近两周里，大概有几天觉得不太容易真正放松下来呢？',
+    ('GAD-7', 5): '不用急，慢慢回想就好。最近两周里，大概有几天觉得心里静不下来、不太容易安坐呢？',
+    ('GAD-7', 6): '你按自己的节奏说就好，我会耐心听着。最近两周里，大概有几天觉得比平时更容易心烦或有点急躁呢？',
+    ('GAD-7', 7): '我会认真陪着你，有什么顾虑都可以慢慢说。最近两周里，大概有几天会隐隐害怕，觉得好像有不太好的事情要发生呢？',
 }
 SUPPORTIVE_QUESTION_STYLE = (
-    '采用积极引导的交流方式：支持用户表达真实感受，不暗示答案。先用一句简短、贴合原话的支持性回应，再问当前条目。'
-    '可以说“我在听，你可以慢慢说”“按你的实际感受回答就好”；不重复空泛鼓励，不催促完成。'
-    '不要求用户乐观、振作或往好处想，不评价回答好坏，不因低频回答说“太好了”，不因高频回答责备或表现失望。'
-    '保留当前条目的含义、原有计分方向和最近两周的回顾范围，不能把缺少兴趣改成开心的频率，或把难以放松改成能放松的频率。'
+    '采用积极引导的交流方式：先真诚接住用户的具体经历，肯定愿意分享的心意，再自然衔接一个日常、温和的问题；不暗示答案。'
+    '可以说“谢谢你愿意告诉我”“我在听，你可以慢慢说”“按你的实际感受回答就好”，让关心贴合原话，给用户充分表达的空间。'
+    '尊重每一种真实感受，不评价回答好坏；肯定分享而非频率选项，陪伴用户表达，不要求表现乐观。'
+    '用温和生活化的表达了解当前条目，保留原有计分方向和最近两周的范围；开心或能放松的频率与困难出现的频率分别理解，不相互代替。'
     '不预设症状存在或已经好转；用户表达积极经历时认真回应，但不能据此代填“完全没有”。'
     '遇到含糊回答时温和澄清；需要列选项时完整、等同呈现当前选项，不推荐或默认任何答案。'
     '每次只问一个具体问题；连续了解两三项后留出倾诉或休息空间，允许暂停，后续依照后台已保存的进度继续。'
@@ -297,23 +298,49 @@ def demo_question_item(text):
 def question_item(text,scale):
     if scale=='mood_interest':return demo_question_item(text)
     if not re.search(r'两周|十四天|14天',text) or not re.search(r'[？?]|吗|呢|如何|怎么样|有没有|多少|频繁',text):return None
+    question=re.split(r'两周|十四天|14天',text,maxsplit=1)[-1]
+    if scale in CORE_TARGETS:
+        # Warm wording may share a cue (担忧, 烦躁) with another item. Identify
+        # the actual difficulty, rather than letting a shared noun select it.
+        # Check both core scales so a multi-item question never binds one answer.
+        if len(re.findall(r'[？?]',question))>1:return None
+        negative={
+            ('PHQ-9',1):POLARITY_GUARDS['PHQ-9',1],
+            ('PHQ-9',2):r'低落|沮丧|没有盼头|没盼头|不太开心|不开心|心情不好|心情(?:有点|有些|比较)?沉',
+            ('PHQ-9',3):r'难以入睡|睡不着|睡不好|不太好入睡|夜里容易醒|睡眠中断|睡得过多|失眠|难以睡|睡得太多',
+            ('PHQ-9',4):r'疲倦|疲惫|缺乏精力|没精力|累|精力不太够用',
+            ('PHQ-9',5):r'食欲减少|吃得过多|胃口差|胃口不太好|吃不下|吃太多|吃得偏多',
+            ('PHQ-9',6):r'自责|失望|没价值|没有价值',
+            ('PHQ-9',7):POLARITY_GUARDS['PHQ-9',7],
+            ('PHQ-9',8):r'变慢|缓慢|慢一些|静不下心|坐立不安',
+            ('PHQ-9',9):r'伤害|死|不想活',
+            ('GAD-7',1):r'紧张|焦虑|坐立不安',
+            ('GAD-7',2):POLARITY_GUARDS['GAD-7',2],
+            ('GAD-7',3):r'(?:担忧|担心)(?:得)?(?:过多|太多|比较多|较多)',
+            ('GAD-7',4):POLARITY_GUARDS['GAD-7',4],
+            ('GAD-7',5):r'难以安坐|无法安坐|不能安坐|不太容易安坐|不容易安坐',
+            ('GAD-7',6):r'烦恼|急躁|烦躁|心烦',
+            ('GAD-7',7):r'可怕|害怕|(?:不太好|不好|糟糕|坏).{0,8}事情.{0,6}发生',
+        }
+        # “烦躁得难以安坐” describes one restlessness item, not irritability
+        # plus restlessness. Separate clauses asking both still remain ambiguous.
+        irritability=re.sub(r'烦躁(?:得|到|以至于)(?=(?:难以|无法|不能|不太容易|不容易)安坐)','',question)
+        matches=[]
+        for target in CORE_TARGETS:
+            for index in range(1,len(ITEMS[target])+1):
+                probe=irritability if (target,index)==('GAD-7',6) else question
+                if not re.search(negative[target,index],probe):continue
+                if (target,index)==('PHQ-9',8) and not re.search(r'动作|说话',question):continue
+                if (target,index)==('GAD-7',1) and not re.search(r'紧张|焦虑',question) and re.search(r'动作|说话',question):continue
+                if (target,index)==('GAD-7',2) and not re.search(r'担忧|担心',question):continue
+                matches.append((target,index))
+        return matches[0][1] if len(matches)==1 and matches[0][0]==scale else None
+    # Keep the existing custom-indicator matching independent of core wording.
     question=re.split(r'两周|十四天|14天',text)[-1]
     exact=[i+1 for i,topic in enumerate(ITEMS[scale]) if topic in question]
-    if scale in CORE_TARGETS and not exact:
-        question=re.split(r'比如|譬如|例如',question,maxsplit=1)[0]
     matched=exact or [i+1 for i,cues in enumerate(TOPIC_CUES[scale]) if any(c in question for c in cues)]
     if len(matched)!=1:return None
-    index=matched[0]
-    guard=POLARITY_GUARDS.get((scale,index))
-    if guard and not re.search(guard,question):return None
-    negative={
-        ('PHQ-9',2):r'低落|沮丧|没有盼头|没盼头|不开心|心情不好',('PHQ-9',3):r'难以入睡|睡不着|睡不好|睡眠中断|睡得过多|失眠|难以睡|睡得太多',
-        ('PHQ-9',4):r'疲倦|疲惫|缺乏精力|没精力|累',('PHQ-9',5):r'食欲减少|吃得过多|胃口差|吃不下|吃太多',
-        ('PHQ-9',6):r'自责|失望|没价值|没有价值',('PHQ-9',8):r'变慢|缓慢|坐立不安',('PHQ-9',9):r'伤害|死|不想活',
-        ('GAD-7',1):r'紧张|焦虑|坐立不安',('GAD-7',2):r'停止|控制|停不下',('GAD-7',3):r'担忧|担心',
-        ('GAD-7',5):r'烦躁|难以安坐|坐立',('GAD-7',6):r'烦恼|急躁|烦躁',('GAD-7',7):r'可怕|害怕|担心'}
-    if (scale,index) in negative and not re.search(negative[(scale,index)],question):return None
-    return index
+    return matched[0]
 
 class ScreeningResult(Base):
     __tablename__='robot_voice_screening_results'
@@ -800,7 +827,7 @@ class Screening:
                     else:
                         self.question_key,self.question_context,self.question_followup=None,None,None
                         if self.core_only and self.stage=='collecting' and not self.pending and not self.end_after_response:
-                            feedback = '刚才先回应了感受。用户愿意继续聊时，下一次回应请接上当前条目的两周频率问题。'
+                            feedback = '刚才接住了用户的感受。若用户愿意继续，先真诚感谢这份分享，再顺着经历温和了解当前方向的近两周频率。'
                             if getattr(self,'collection_feedback',None)!=feedback:
                                 self.collection_feedback=feedback
                                 self.version+=1
@@ -922,8 +949,8 @@ class Screening:
                             self.pending = (matches[0], entry.message_id)
         if (self.streamlined and self.stage=='collecting' and len(self.answers)==before[1]
                 and not self.end_after_response and self.pending is None):
-            self.collection_feedback=('刚才的回答还不能确定该条目频率，请温和补问一次，不要反复要求确认。'
-                if self.question_key else '刚才的问题没有对应仍缺的方向。下一次请纠正话题，只询问后台指定的下一项，不能自行认为已经采齐。')
+            self.collection_feedback=('谢谢用户愿意分享，刚才的频率还需要一点了解，请温和补问一次，给用户慢慢回想或暂停的空间。'
+                if self.question_key else '先回应用户刚才的经历，感谢愿意分享，再自然过渡到后台指定、尚未了解的方向；以真实确认的回答保留进度。')
             self.version+=1
         if (self.review_mode=='live' and self.stage in ('companionship','waiting_context') and not self.context_checkin_asked
                 and self.user_turn_waiting_for_reply
@@ -1070,21 +1097,26 @@ class Screening:
         if scale=='coping_resources':
             conversational_style+='当前了解应对与支持资源的出现频率，保留资源存在的正向含义，不改问缺乏资源的频率，不倒置计分。'
         if (scale,index) in POLARITY_GUARDS:
-            conversational_style+='保留问题的负向含义，问清困难或缺少的情况，不把有兴趣、能放松等正向经历误记为症状。'
+            conversational_style+='先肯定用户愿意分享，再用日常措辞了解该方向遇到困难时的频率；积极经历也认真倾听，与困难的频率分别记录，保持题意和计分方向一致。'
         if self.pending:
             option=OPTIONS_BY_SCALE[scale][self.pending[0]]
             if scale=='coping_resources':
-                return base + conversational_style + (f'温和复述供用户纠正：谢谢你告诉我。最近两周，你提到“{topic}”这样的应对或支持资源时，频率大约是“{option}”，我理解得对吗？'
-                               '不推断用户缺乏韧性，不把资源存在与否当成诊断；不换话题、不要求报具体天数。')
-            return base + conversational_style + (f'温和复述供用户纠正：谢谢你告诉我。最近两周，“{topic}”出现的情况是“{option}”，我这样理解对吗？'
-                           '保留用户描述的含义，不引导选择；不换话题、不要求报具体天数。')
+                return base + conversational_style + (f'温和复述并邀请纠正：谢谢你愿意告诉我。最近两周，你提到“{topic}”这样的应对或支持资源，频率大约是“{option}”，我理解得对吗？'
+                               '让用户按真实感受补充，保留资源存在的正向含义；围绕这次分享继续，频率已明确时无需额外追问天数。')
+            confirmation_topic=topic
+            if (scale,index) in CORE_OPENERS:
+                confirmation_topic=CORE_OPENERS[scale,index].split('。')[-1]
+                confirmation_topic=re.sub(r'^最近两周里，|大概有几天|呢[？?]$','',confirmation_topic)
+            return base + conversational_style + (f'温和复述并邀请纠正：谢谢你愿意和我分享。最近两周，“{confirmation_topic}”这样的情况大约是“{option}”，我这样理解对吗？'
+                           '贴近用户原话，留出补充和纠正的空间，不暗示答案、不引导选择；围绕当前经历继续，频率已明确时无需额外追问天数。')
         options=OPTIONS_BY_SCALE[scale]
         if self.core_only:
             conversational_style+='把近两周和大约多少天问在同一个问题里。只回答“有时”“有点”“经常”时，顺着原话自然问大概有几天，再继续其它话题。'
         opener = CORE_OPENERS.get((scale,index)) if self.core_only else None
         if opener:
-            conversational_style += f'可直接采用这个支持性问法：“{opener}”其中已包含一句支持性回应，可按用户原话调整这句回应，不再额外叠加安慰；保留后面的题意和时间范围，等用户回答。'
-        return base + conversational_style + (f'后台已根据对话线索安排进一步了解。下一次回应先接住用户经历，再自然衔接一个关于最近两周“{topic}”的简短问题，不要只说“你继续说”。'
+            conversational_style += f'可自然参考这个陪伴式问法：“{opener}”先真诚接住并肯定用户愿意分享的心意，支持语可贴近刚才的经历调整；保持后面的题意、频率方向和两周范围，耐心听用户回答。'
+        focus='当前指定方向' if opener else f'“{topic}”'
+        return base + conversational_style + (f'后台已根据对话线索安排进一步了解。下一次回应先接住用户经历，再自然衔接一个关于最近两周{focus}的生活化小问题，让对方感受到被耐心倾听。'
                        f'若自由表达无法整理出频率，才温和澄清，选项为：{"、".join(options)}。'
                        '不引导选择，不猜测答案。已确认一个条目后，先简短回应，再自然衔接后台指定的下一项；不能把一轮通话限制成一个条目，也不要在尚缺信息时反复说随时再来聊。每次只问一个具体小问题，连续了解两三项后留出倾诉或休息空间，用户不愿意、痛苦或想结束时立即停止。')
 
