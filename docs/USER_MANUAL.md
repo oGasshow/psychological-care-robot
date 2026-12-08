@@ -163,13 +163,9 @@ cd psychological-care-robot
 
 公开仓库包含源码、使用手册、测试、配置示例和报告参考模板，不包含真实密钥、数据库和私有安装包。模型权重已经放在公开的[模型交接附件](operations/model-release.md)，按清单校验后放到目标设备配置的位置。
 
-已获服务器运维权限的接手人，可按[私有运行资料取得说明](operations/private-runtime-handoff.md)运行：
+2026年12月8日已在新服务器全新部署，没有恢复旧服务器账号与业务记录。新用户需注册；已配置电脑的连接已切换。新接手人使用本次授权交付的配置和私有安装包，位置见[新服务器部署记录](operations/fresh-server-2026-12-08.md)。
 
-```bash
-python tools/fetch_private_handoff.py --host SERVER_IP --user SSH_USER
-```
-
-工具会交互式询问密码，校验服务器身份和归档校验值，下载到本机忽略目录；不会自动解压或覆盖运行环境。负责人另行提供运维登录信息。私有归档是打包时快照，不是实时数据，也不能用其中旧源码覆盖最新GitHub版本。
+旧服务器已无法访问，`tools/fetch_private_handoff.py` 对应的旧归档尚未放到新服务器，当前不能通过该命令取得运行资料。历史归档说明见[私有运行资料取得说明](operations/private-runtime-handoff.md)；勿用旧配置覆盖新连接。
 
 管理员账号授权只由部署负责人操作。现有 `backend/tools/manage_reports.py --runtime` 入口按本地SQLite运行资料设计，不能拿终端配置直接当服务器管理员授权命令。中央PostgreSQL账号授权需使用数据库所有者的运维流程，不能给终端账号开放管理权限。
 

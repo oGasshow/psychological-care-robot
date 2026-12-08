@@ -48,6 +48,8 @@ journalctl -u robot-care-edge-api -u robot-care-edge-worker -n 80 --no-pager
 
 ## 服务器位置
 
-新版中央应用：`/opt/robot-care-central/app`；服务配置：`/etc/xinyi/central.env`。服务为 `robot-care-central-api` 和 `robot-care-central-web`，分别监听 127.0.0.1:8011、127.0.0.1:3011。PostgreSQL 数据库为 `robot_care`，旧 `/var/lib/xinyi/xinyi.db` 是迁移前保留的 SQLite 副本。旧 `/opt/xinyi` 项目没有覆盖。
+新版中央应用：`/opt/robot-care-central/app`；服务配置：`/etc/xinyi/central.env`。服务为 `robot-care-central-api` 和 `robot-care-central-web`，分别监听 127.0.0.1:8011、127.0.0.1:3011。PostgreSQL 数据库为 `robot_care`。
+
+2026-12-08 已按负责人要求在新服务器全新部署并切换本机连接，未恢复旧服务器数据。旧服务器的 SQLite 副本和 `/opt/xinyi` 路径不代表新服务器现状。接入方式、私有安装包及初始备份见[新服务器部署记录](fresh-server-2026-12-08.md)。
 
 迁移工具 `backend/tools/migrate_to_postgres.py` 仅向空目标数据库导入一致性 SQLite 快照，逐表校验行数并设置主键序列；已有目标数据时拒绝覆盖。23 项隔离 PostgreSQL 测试与端到端虚构量表验证不等于树莓派硬件、真人语音或 SEGA 临床效果验收。

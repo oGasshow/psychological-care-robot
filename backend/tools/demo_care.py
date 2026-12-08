@@ -422,8 +422,8 @@ def start(root,cfg,frontend=True):
             launch('frontend',cmd,PROJECT/'frontend',frontend_env)
         # Give the persistent worker a bounded opportunity to finish seed analysis.
         with httpx.Client(base_url=base,trust_env=False,timeout=5) as client:
-            h={'Authorization':'Bearer '+cfg['users'][0]['token']}
-            for _ in range(200 if cfg.get('session_ids') else 0):
+            h={'Authorization':'Bearer '+cfg['users'][0]['token']} if cfg.get('users') else {}
+            for _ in range(200 if cfg.get('session_ids') and cfg.get('users') else 0):
                 s=client.get(f'/api/robot-insights/sessions/{cfg["session_ids"][0]}/summary',headers=h).json()
                 if not any(s['analysis_counts'][k] for k in ('pending','running','retry_wait')):
                     break

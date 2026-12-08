@@ -83,6 +83,42 @@ def test_N44_real_prepare_start_stop_and_restart_preserves_data(tmp_path,trace):
         stop()
 
 
+def test_unseeded_runtime_starts_without_users_and_preserves_registration(tmp_path):
+    runtime=tmp_path/'empty_normal_runtime'
+    env=dict(os.environ,PYTHONUTF8='1')
+    args=['tools/demo_care.py']
+    prepared=run([*args,'prepare','--runtime',str(runtime)],env)
+    assert prepared.returncode==0,prepared.stderr
+    path=runtime/'access.json'
+    cfg=json.loads(path.read_text(encoding='utf-8'))
+    cfg.update(users=[],session_ids=[],seed_sample_data=False)
+    path.write_text(json.dumps(cfg),encoding='utf-8')
+    base=f'http://127.0.0.1:{cfg["backend_port"]}'
+    credentials={'username':'virtual_fresh_start','password':'fictional-only'}
+    try:
+        for first_start in (True,False):
+            started=run([*args,'start','--runtime',str(runtime),'--no-frontend'],env)
+            assert started.returncode==0,started.stderr
+            saved=json.loads(path.read_text(encoding='utf-8'))
+            assert saved['users']==[] and saved['session_ids']==[]
+            with httpx.Client(base_url=base,trust_env=False,timeout=5) as client:
+                assert client.get('/health').status_code==200
+                if first_start:
+                    response=client.post('/api/auth/register',json={**credentials,
+                        'emergency_contact_name':'虚构联系人','emergency_contact_phone':'00000000',
+                        'emergency_contact_authorized':True})
+                    assert response.status_code==201,response.text
+                response=client.post('/api/auth/login',json=credentials)
+                assert response.status_code==200,response.text
+                headers={'Authorization':'Bearer '+response.json()['access_token']}
+                sessions=client.get('/api/robot-records/sessions',headers=headers)
+                assert sessions.status_code==200 and sessions.json()['items']==[]
+            stopped=run([*args,'stop','--runtime',str(runtime)],env)
+            assert stopped.returncode==0,stopped.stderr
+    finally:
+        run([*args,'stop','--runtime',str(runtime)],env)
+
+
 def test_demo_start_rejects_a_listener_it_does_not_own(tmp_path):
     runtime=tmp_path/'dedicated_virtual_demo'
     env=dict(os.environ,PYTHONUTF8='1')

@@ -6,7 +6,7 @@
 
 模型文件：[模型权重交接附件](operations/model-release.md)，提供当前安装的 SEGA 与辅助模型及校验信息。
 
-接手人已有服务器权限时：[一条命令取齐真实运行资料](operations/private-runtime-handoff.md)，无需逐项联系负责人补密钥。
+最新部署：[2026-12-08 新服务器部署记录](operations/fresh-server-2026-12-08.md)，包括新库范围、开发电脑入口、私有安装包与初始备份。旧服务器的[私有资料下载入口](operations/private-runtime-handoff.md)当前不可用。
 
 [返回项目首页](../README.md)
 
