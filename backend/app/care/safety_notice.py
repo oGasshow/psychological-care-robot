@@ -3,6 +3,7 @@
 Run independently of model/job availability. Callers must supply owned, scoped rows.
 """
 from care_core import safety
+from ..voice.crisis_comfort import voice_safety_evidence
 from ..robot_records import RecordSession
 
 
@@ -18,12 +19,18 @@ def dialogue_danger_notice(db, rows):
         if session is None or session.state=='deleted':
             continue
         draft=effective(db,row)
-        signal=safety(draft['effective_content'])
-        unclear+=signal['safety_signal']=='undetermined'
-        if signal['safety_signal']=='explicit_danger_expression':
+        if session.source == 'doubao_realtime':
+            signal, expressions, rule_ids = voice_safety_evidence(draft['effective_content'])
+        else:
+            evidence = safety(draft['effective_content'])
+            signal = evidence['safety_signal']
+            expressions = evidence.get('matched_expressions', [])
+            rule_ids = evidence['matched_rule_ids']
+        unclear += signal == 'undetermined'
+        if signal == 'explicit_danger_expression':
             sources.append(dict(record_id=row.id,recording_session_id=row.recording_session_id,
                 occurred_at=row.occurred_at,input_revision=draft['input_revision'],is_test=bool(session.is_test),
-                expressions=signal.get('matched_expressions',[]),rule_ids=signal['matched_rule_ids']))
+                expressions=expressions,rule_ids=rule_ids))
     return dict(status='explicit_danger_expression' if sources else 'not_detected',
         count=len(sources),sources=sources,unclear_count=unclear,
         basis='当前范围内用户已完成对话的有效稿；明确危险表达规则，排除否认、引用、他人转述及明确假设。',

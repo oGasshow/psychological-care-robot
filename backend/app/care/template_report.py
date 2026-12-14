@@ -111,6 +111,48 @@ def read_template_report(db,uid,sid,period='session',*,as_of=None):
             RecordSession.started_at>=start,RecordSession.started_at<end,RecordSession.ended_at<=end).order_by(RecordSession.started_at,RecordSession.id).all()
         sessions=[s for s in candidates if summary(db,s)['is_complete']]
         data=trends_data(db,uid,selected=[s.id for s in sessions],time_from=start,time_to=end,include_assessments=False)
+    return _build_template_report(db,uid,period,generated,sessions,data,start,end,is_test=bool(anchor.is_test))
+
+
+def read_template_range_report(db,uid,period,*,is_test=False,as_of=None):
+    if period not in ('three_days','week'):raise CareError(422,'validation_error')
+    generated=as_of or now()
+    start=stamp(dt(generated)-timedelta(hours=72 if period=='three_days' else 168));end=generated
+    candidates=db.query(RecordSession).filter(
+        RecordSession.user_id==uid,RecordSession.is_test==is_test,RecordSession.state=='closed',
+        RecordSession.started_at>=start,RecordSession.started_at<=end,RecordSession.ended_at<=end
+    ).order_by(RecordSession.started_at,RecordSession.id).all()
+    sessions=[s for s in candidates if summary(db,s)['is_complete']]
+    # This endpoint uses a closed time interval; the legacy reader retains its
+    # existing half-open query behavior for old callers.
+    data=trends_data(db,uid,selected=[s.id for s in sessions],time_from=start,
+        time_to=stamp(dt(end)+timedelta(microseconds=1)),include_assessments=False)
+    return _build_template_report(db,uid,period,generated,sessions,data,start,end,is_test=is_test)
+
+
+def _session_scale_hint(db, uid, session):
+    from ..voice.collection_plan import CollectionPlan, key
+    from ..voice.collection_sources import answer_records
+    from ..voice.screening import CollectionTrace
+
+    trace = db.get(CollectionTrace, session.id)
+    urgent = trace and trace.owner == uid and trace.payload.get('stage') == 'urgent'
+    plan = db.get(CollectionPlan, key(uid, session.is_test))
+    count = 0
+    if plan and plan.owner == uid:
+        for answer in plan.payload.get('answers', {}).values():
+            if not answer or not answer.get('evidence_ids'):
+                continue
+            records, valid = answer_records(db, uid, session.is_test, answer)
+            if valid and records:
+                count += 1
+    reason = '本次对话优先提供安全关怀，已暂停量表采集' if urgent else '本次对话未新增可确认的量表作答'
+    if count:
+        return f'{reason}；当前账号跨会话任务已累计保存 {count} 项作答，切换“近三天”或“近七天”可查看累计量表评分。'
+    return reason + '。' if urgent else None
+
+
+def _build_template_report(db,uid,period,generated,sessions,data,start,end,*,is_test):
     rows=data.pop('records')
     messages=[dict(role=r.role,text_status=r.text_status,occurred_at=r.occurred_at,**effective(db,r)) for r in rows if not exclusion(r)]
     combined=for_sessions(db,uid,[s.id for s in sessions],allowed_record_ids={r.id for r in rows})
@@ -138,13 +180,21 @@ def read_template_report(db,uid,sid,period='session',*,as_of=None):
     contact=contact_alert(db,uid,[s.id for s in sessions],danger= danger,combined=combined,personal=personal)
     dto=dict(template_version=VERSION,username=db.get(User,uid).username,generated_at=generated,
         user_id=uid,personal_profile=personal,
-        report_range=period,range_label=PERIODS[period],time_from=start,time_to=end,is_test=bool(anchor.is_test),
+        report_range=period,range_label=PERIODS[period],time_from=start,time_to=end,is_test=bool(is_test),
         conversation_count=len(sessions),user_turns=len(messages),elapsed_seconds=round(elapsed),
         transcription_status=transcription,combined_score=combined,instruments=instruments,
         emotion_trend=chart,signals=signals,summary_sections=sections,
         summary=overview,suggestions=suggestions[:3],support_notice=support,emergency_contact_action=contact,qr_status='not_configured')
-    material=dict(dto,generated_at=None,messages=messages,source_references=data['source_references'],confirmed_items=confirmed,
+    material={k:v for k,v in dto.items() if k not in ('generated_at','suggestions')}
+    if period!='session':
+        # The moving clock bounds select evidence but are not evidence themselves.
+        # Keep the hash stable until the records inside the window actually change.
+        material.pop('time_from')
+        material.pop('time_to')
+    material.update(messages=messages,source_references=data['source_references'],confirmed_items=confirmed,
         selected_sessions=[dict(id=s.id,started_at=s.started_at,ended_at=s.ended_at,last_sequence_no=s.last_sequence_no) for s in sessions])
     digest=sha256(json.dumps(material,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     dto.update(source_snapshot_hash=digest,report_id='R-'+digest[:16].upper())
+    # The account-level progress hint is not evidence used to score this report.
+    dto['scale_empty_hint'] = _session_scale_hint(db, uid, sessions[0]) if period == 'session' and not instruments else None
     return dto

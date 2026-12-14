@@ -289,3 +289,13 @@ class OllamaProtocolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_daily_emotion_vocabulary_and_negative_phrases_are_not_positive():
+    cases={'我今天心情挺好的':'positive','我今天心情有点郁闷':'negative','这几天我都睡不好':'negative',
+        '状态不错，很踏实':'positive','我很心烦，有些发愁':'negative','我的心情不好':'negative'}
+    for text,label in cases.items():assert analyze(text)['emotion_label']==label,(text,analyze(text))
+    for text in ('我心情不太好','这感觉不太好','我并不觉得挺好的','我没有失眠','我一点都不心烦'):
+        assert analyze(text)['emotion_label']!='positive',text
+    assert analyze('系统会不会主动了解我的近况？')['classification_status']=='unable_to_determine'
+    assert configuration()['config_summary']['rules_version']=='rules-v1.2'

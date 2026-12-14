@@ -3,7 +3,7 @@
 Loads the author's separately installed reference code/weights; does not vendor them.
 Input NPZ requires text/audio/question/gender/emotion with the author's aligned layout.
 """
-import argparse,hashlib,json,os,sys
+import argparse,hashlib,io,json,os,sys
 from pathlib import Path
 
 PIN='0514201653d71728015cf4aea2816c9151b94f71'
@@ -35,7 +35,10 @@ def run(args):
         values={n:data[n+'_feature'][:1] for n in names}
         source='author_heldout_feature_fixture'
     else:
-        with np.load(args.features,allow_pickle=False) as data:
+        feature_input=io.BytesIO(sys.stdin.buffer.read(16*1024*1024+1)) if args.features_stdin else args.features
+        if args.features_stdin and feature_input.getbuffer().nbytes>16*1024*1024:
+            raise ValueError('features_too_large')
+        with np.load(feature_input,allow_pickle=False) as data:
             values={n:data[n] for n in names}
             record_ids=data['record_ids'];question_ids=data['question_record_ids']
             if record_ids.shape!=(3,) or question_ids.shape!=(3,) or record_ids.dtype.kind not in 'iu' or question_ids.dtype.kind not in 'iu':
@@ -69,7 +72,7 @@ def run(args):
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--reference',type=Path,required=True)
-    group=p.add_mutually_exclusive_group(required=True);group.add_argument('--fixture',action='store_true');group.add_argument('--features',type=Path)
+    group=p.add_mutually_exclusive_group(required=True);group.add_argument('--fixture',action='store_true');group.add_argument('--features',type=Path);group.add_argument('--features-stdin',action='store_true')
     args=p.parse_args()
     try:result=run(args)
     except Exception as exc:

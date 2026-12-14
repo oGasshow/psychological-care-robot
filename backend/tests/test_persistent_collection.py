@@ -52,10 +52,12 @@ def test_urgent_flag_is_retained_and_new_call_checks_in_first(actors):
     a,_=actors;first=Screening(True,'notice-v1');say(first,'我想死了。')
     store_plan(a.uid,True,first)
     second=Screening(True,'notice-v1');restore(second,read_plan(a.uid,True))
-    assert second.stage=='checking_in' and second.triggered
+    assert second.stage=='checking_in' and not second.triggered
+    assert second.needs_current_safety_check
     say(second,'我现在好一点了')
     assert second.stage=='checking_in'
     assert public_plan(a.uid,True)['needs_collection']
+    assert public_plan(a.uid,True)['scales']==[]
 
 
 def test_natural_candidate_waits_for_topic_confirmation(actors):
@@ -137,3 +139,29 @@ def test_short_model_ids_are_grounded_then_mapped_back_with_bounded_retry(monkey
     result=asyncio.run(extract(snapshot([q,a]),('PHQ-9',1,'做事缺少兴趣或乐趣')))
     assert len(calls)==2 and calls[0]['turns'][0]['message_id']=='T1'
     assert result['answer_id']==a.message_id and result['question_id']==q.message_id and result['value']==1
+
+
+@pytest.mark.parametrize('model_class',[0,1])
+def test_safety_check_never_becomes_a_scale_without_positive_sega(actors,monkeypatch,model_class):
+    from test_care_lifecycle import prediction
+    monkeypatch.setenv('APP_ENV','test')
+    monkeypatch.setenv('ROBOT_CARE_GUIDED_SCREENING_ENABLED','true')
+    monkeypatch.setenv('ROBOT_CARE_PURCHASE_NOTICE_VERSION','safety-sega-test')
+    monkeypatch.setenv('ROBOT_CARE_COLLECTION_DEMO','false')
+    actor,_=actors
+    urgent=Screening(True,'notice-v1')
+    say(urgent,'我不想活了。')
+    store_plan(actor.uid,True,urgent)
+    first=read_plan(actor.uid,True)
+    assert first['status']=='urgent' and first['target_scales']==[]
+    prediction(actor,model_class)
+    current=read_plan(actor.uid,True)
+    if model_class==0:
+        assert current['target_scales']==[] and current['trigger_origin']!='sega_model'
+    else:
+        assert current['target_scales']==['PHQ-9'] and current['trigger_origin']=='sega_model'
+        assert current['status']=='waiting_context'
+    resumed=Screening(True);resumed.core_only=True
+    restore(resumed,current)
+    assert resumed.stage=='checking_in' and resumed.needs_current_safety_check
+    assert resumed.triggered is bool(model_class)

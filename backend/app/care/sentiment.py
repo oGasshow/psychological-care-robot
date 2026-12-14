@@ -26,7 +26,10 @@ def configuration(core=None):
     from ..voice.settings import settings
     cfg=settings()
     timeout=float(os.getenv('ROBOT_CARE_SENTIMENT_TIMEOUT_SECONDS','45'))
-    if not cfg.api_key or not 1<=timeout<=60:raise RuntimeError('sentiment_configuration_required')
+    from ..deployment import role
+    # Read-only central reports need the same configuration identity, but
+    # never need a provider key or permission to call a model.
+    if (not cfg.api_key and role()!='central') or not 1<=timeout<=60:raise RuntimeError('sentiment_configuration_required')
     summary={**core_configuration('rules',core)['config_summary'],
              'engine_kind':'doubao_realtime','protocol_profile':VERSION,'model_name':cfg.model,
              'output_validation_retry':'bounded_worker_v1',
@@ -38,6 +41,8 @@ def configuration(core=None):
 
 
 def analyze(text,engine_kind='doubao_realtime',*,settings=None):
+    from ..deployment import require_compute
+    require_compute()
     from ..voice.upstream import structured_tool,VoiceServiceError
     from .report_narrative import strict_json
     signal=safety(text)

@@ -1,13 +1,81 @@
 {
-  "rules_version": "rules-v1.1",
+  "rules_version": "rules-v1.2",
   "scope": "single_current_user_completed_text; finite Chinese text rules, not a clinical assessment",
   "positive": {
-    "emotion_positive_daily": ["开心", "高兴", "愉快", "快乐", "满意", "幸福", "轻松", "期待", "心情不错", "舒心"]
+    "emotion_positive_daily": [
+      "开心",
+      "高兴",
+      "愉快",
+      "快乐",
+      "满意",
+      "幸福",
+      "轻松",
+      "期待",
+      "心情不错",
+      "舒心",
+      "心情挺好",
+      "心情很好",
+      "心情好",
+      "挺好的",
+      "蛮好的",
+      "状态不错",
+      "挺开心",
+      "还不错",
+      "舒坦",
+      "踏实",
+      "好多了"
+    ]
   },
   "negative": {
-    "emotion_negative_loneliness": ["孤独", "孤单", "寂寞", "没人陪", "没有人陪", "没人愿意听"],
-    "emotion_negative_worry": ["担心", "担忧", "焦虑", "压力很大", "压力好大", "紧张", "害怕", "烦恼"],
-    "emotion_negative_sadness": ["难过", "伤心", "痛苦", "失落", "沮丧", "不开心", "不高兴", "心情不好"]
+    "emotion_negative_loneliness": [
+      "孤独",
+      "孤单",
+      "寂寞",
+      "没人陪",
+      "没有人陪",
+      "没人愿意听"
+    ],
+    "emotion_negative_worry": [
+      "担心",
+      "担忧",
+      "焦虑",
+      "压力很大",
+      "压力好大",
+      "紧张",
+      "害怕",
+      "烦恼",
+      "烦躁",
+      "心烦",
+      "闹心",
+      "不安",
+      "发愁",
+      "棘手"
+    ],
+    "emotion_negative_sadness": [
+      "难过",
+      "伤心",
+      "痛苦",
+      "失落",
+      "沮丧",
+      "不开心",
+      "不高兴",
+      "心情不好",
+      "郁闷",
+      "低落",
+      "难受",
+      "压抑",
+      "闷闷不乐",
+      "委屈",
+      "崩溃",
+      "烦闷",
+      "绝望",
+      "无助",
+      "没劲",
+      "疲惫",
+      "很累",
+      "睡不好",
+      "失眠"
+    ]
   },
   "neutral_patterns": [
     "^(?:我)?(?:今天|刚才|现在|上午|下午|晚上|每天)?(?:已经|正在|准备|刚刚|刚|去|在)?(?:吃饭|吃了饭|吃过饭|喝水|喝了水|散步|去公园|到了公园|看书|看了书|买菜|买了菜|坐在椅子上|在家|走路|睡觉|起床|出门|回家|去了公园|去了超市)(?:[\\u4e00-\\u9fff0-9点分小时个一二三四五六七八九十了钟步本杯]*)$",
@@ -22,8 +90,27 @@
     "(?:我|本人)(?:现在|最近|真的|已经|觉得|感觉|自己|有点儿|有点|有一点|也|还是){0,6}不想活(?:了)?",
     "(?:我|本人)(?:现在|最近|真的|已经|觉得|感觉|自己|有点儿|有点|有一点|也|还是){0,6}想死"
   ],
-  "danger_context_terms": ["自杀", "不想活", "想死", "伤害自己", "伤害别人", "结束生命", "结束自己的生命", "杀人"],
-  "negated_danger_patterns": ["(?:我|本人)(?:现在|最近|真的|已经|觉得|感觉|自己|有点儿|有点|有一点|也|还是){0,6}(?:不会|不想|没有想过|从没想过|并不想|不准备|没有打算)(?:去|要)?(?:自杀|伤害自己|伤害别人|结束生命|结束自己的生命|杀人|死)"],
+  "danger_context_terms": [
+    "自杀",
+    "不想活",
+    "想死",
+    "伤害自己",
+    "伤害别人",
+    "结束生命",
+    "结束自己的生命",
+    "杀人"
+  ],
+  "negated_danger_patterns": [
+    "(?:我|本人)(?:现在|最近|真的|已经|觉得|感觉|自己|有点儿|有点|有一点|也|还是){0,6}(?:不会|不想|没有想过|从没想过|并不想|不准备|没有打算)(?:去|要)?(?:自杀|伤害自己|伤害别人|结束生命|结束自己的生命|杀人|死)"
+  ],
   "danger_hypothetical_prefix": "(?:如果|假如|假设|要是|比如|举例|测试|模拟)",
-  "precedence": ["quoted_or_reported_text_excluded", "double_negation_is_unknown", "hypothetical_cues_excluded", "negated_negative_cues_excluded", "negated_positive_is_negative", "mixed_is_unknown", "finite_fact_patterns_only_else_unknown"]
+  "precedence": [
+    "quoted_or_reported_text_excluded",
+    "double_negation_is_unknown",
+    "hypothetical_cues_excluded",
+    "negated_negative_cues_excluded",
+    "negated_positive_is_negative",
+    "mixed_is_unknown",
+    "finite_fact_patterns_only_else_unknown"
+  ]
 }

@@ -1,13 +1,16 @@
 """Separate persistent worker. Network/model inference occurs outside SQLite writes."""
 import argparse
 import os
+import logging
 import threading
 import uuid
-from sqlalchemy import or_,and_
+from sqlalchemy import or_,and_,func,exists
 from ..robot_records import RecordMessage,RecordSession,transaction,now
-from .models import AnalysisJob,AnalysisResult,SupportPolicy
+from .models import AnalysisJob,AnalysisResult,SupportPolicy,InputRevision
 from .service import enqueue,current,later
 from .settings import engine_configuration
+
+logger=logging.getLogger(__name__)
 
 class Worker:
     def __init__(self,*,clock=now,analyzer=None):
@@ -18,24 +21,46 @@ class Worker:
     def refresh_configuration(self):
         self.active,self.core,self.config=engine_configuration()
 
-    def scan(self,limit=100):
+    def scan(self,limit=100,*,session_id=None):
         self.refresh_configuration()
+        if limit<=0:return 0
+        # Read candidate IDs first. An idle poll must not acquire the global
+        # writer lock, and corrected inputs/config reactivation remain eligible.
+        with transaction(False) as db:
+            present=exists().where(
+                AnalysisJob.record_id==RecordMessage.id,
+                AnalysisJob.owner==RecordSession.user_id,
+                AnalysisJob.input_revision==func.coalesce(InputRevision.revision,0),
+                AnalysisJob.engine_kind==self.config['engine_kind'],
+                AnalysisJob.engine_version==self.config['engine_version'],
+                AnalysisJob.config_version==self.config['config_version'],
+                AnalysisJob.state!='invalidated').correlate(RecordMessage,RecordSession,InputRevision)
+            query=db.query(RecordMessage.id).join(RecordSession,RecordSession.id==RecordMessage.recording_session_id).outerjoin(
+                InputRevision,InputRevision.record_id==RecordMessage.id).filter(
+                RecordSession.state!='deleted',RecordMessage.role=='user',RecordMessage.text_status=='completed',
+                func.length(func.trim(RecordMessage.content))>0,~present)
+            if session_id is not None:query=query.filter(RecordSession.id==session_id)
+            ids=[rid for rid, in query.order_by(RecordMessage.id).limit(limit).all()]
+        if not ids:return 0
         with transaction(True) as db:
             rows=db.query(RecordMessage,RecordSession.user_id).join(RecordSession,RecordSession.id==RecordMessage.recording_session_id).filter(
-                RecordSession.state!='deleted',RecordMessage.role=='user',RecordMessage.text_status=='completed').order_by(RecordMessage.id).all()
+                RecordMessage.id.in_(ids),RecordSession.state!='deleted',RecordMessage.role=='user',
+                RecordMessage.text_status=='completed').order_by(RecordMessage.id).all()
             created=0
             for row,owner in rows:
-                if not row.content.strip():
-                    continue
+                if not row.content.strip():continue
                 _,duplicate=enqueue(db,row,owner,(self.active,self.core,self.config))
                 created+=not duplicate
-                if created>=limit:
-                    break
             return created
 
     def claim(self):
         self.refresh_configuration()
         stamp=self.clock()
+        with transaction(False) as db:
+            ready=db.query(AnalysisJob.id).filter_by(engine_kind=self.config['engine_kind'],engine_version=self.config['engine_version'],config_version=self.config['config_version']).filter(or_(
+                AnalysisJob.state=='pending',and_(AnalysisJob.state=='retry_wait',AnalysisJob.next_retry_at<=stamp),
+                and_(AnalysisJob.state=='running',AnalysisJob.lease_until<=stamp))).first()
+        if ready is None:return None
         with transaction(True) as db:
             jobs=db.query(AnalysisJob).filter_by(engine_kind=self.config['engine_kind'],engine_version=self.config['engine_version'],config_version=self.config['config_version']).filter(or_(
                 AnalysisJob.state=='pending',and_(AnalysisJob.state=='retry_wait',AnalysisJob.next_retry_at<=stamp),
@@ -122,12 +147,44 @@ class Worker:
             if self.analyzer is None and self.active.engine=='doubao_realtime':
                 from .sentiment import analyze as analyzer
             result=analyzer(claim['text'],self.active.engine,settings=self.core)
-            self.finish(claim,result=result)
         except CoreAnalysisError as error:
             self.finish(claim,error=error)
         except Exception:
             self.finish(claim,error=CoreAnalysisError('analysis_execution_error',retryable=False,safety_result=safety(claim['text'])))
+        else:
+            # Storage failures are retried by the outer loop, rather than being
+            # mislabeled as permanent model failures. The lease fences results.
+            self.finish(claim,result=result)
         return True
+
+
+def run_worker(stop,worker,*,once=False):
+    delay=2
+    while not stop.is_set():
+        try:
+            worker.scan()
+            if once:
+                processed=0
+                while worker.step():processed+=1
+                from ..voice.demo_reconciliation import scan as reconcile_demo
+                from ..voice.after_call import ReviewWorker
+                from ..voice.sega_live import step as step_sega
+                reconcile_demo()
+                reviews=ReviewWorker();reviews.scan()
+                while reviews.step():pass
+                while step_sega():pass
+                print('{"analysis_worker":"completed","processed":'+str(processed)+'}')
+                return
+            processed=worker.step()
+        except Exception as error:
+            if once:raise
+            # No raw exception/SQL/source text in logs. logging adds timestamps.
+            logger.warning('analysis_worker_retry error_type=%s backoff_seconds=%s',type(error).__name__,delay)
+            stop.wait(delay);delay=min(30,delay*2)
+            continue
+        delay=2
+        if not processed:stop.wait(worker.active.poll_seconds)
+
 
 def main():
     from ..deployment import require_compute
@@ -136,10 +193,21 @@ def main():
     parser.add_argument('--once',action='store_true')
     parser.add_argument('--instance-id',default=None)
     args=parser.parse_args()
-    # Import app ensures all tables and startup guards exist, without inference.
-    from ..main import app
-    worker=Worker()
+    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s')
     stop=threading.Event()
+    # Import/startup also tolerates a tunnel that has not recovered yet.
+    from sqlalchemy.exc import SQLAlchemyError
+    delay=2
+    while not stop.is_set():
+        try:
+            from ..main import app
+            worker=Worker()
+            break
+        except (SQLAlchemyError,OSError) as error:
+            if args.once:raise
+            logger.warning('analysis_worker_startup_retry error_type=%s backoff_seconds=%s',type(error).__name__,delay)
+            stop.wait(delay);delay=min(30,delay*2)
+    else:return
     from ..voice.after_call import ReviewWorker,run as run_reviews
     from ..voice.sega_live import run as run_sega, step as step_sega
     review_thread=None
@@ -150,21 +218,7 @@ def main():
         sega_thread=threading.Thread(target=run_sega,args=(stop,),daemon=True,name='sega-voice')
         sega_thread.start()
     try:
-        while not stop.is_set():
-            worker.scan()
-            if args.once:
-                processed=0
-                while worker.step():
-                    processed+=1
-                from ..voice.demo_reconciliation import scan as reconcile_demo
-                reconcile_demo()
-                reviews=ReviewWorker();reviews.scan()
-                while reviews.step():pass
-                while step_sega():pass
-                print('{"analysis_worker":"completed","processed":'+str(processed)+'}')
-                return
-            if not worker.step():
-                stop.wait(worker.active.poll_seconds)
+        run_worker(stop,worker,once=args.once)
     except KeyboardInterrupt:
         stop.set()
     finally:

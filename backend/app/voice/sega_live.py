@@ -41,6 +41,7 @@ class CallAudio:
         self.reset()
         self.played = set()
         self.pairs = []
+        self.used_questions = set()
 
     def reset(self):
         self.pcm = bytearray()
@@ -48,7 +49,6 @@ class CallAudio:
         self.voice_frames = 0
         self.overflow = False
         self.turn = None
-        self.played_at_start = set()
 
     def append(self, pcm, speech):
         if self.overflow or not (speech or self.pcm):
@@ -57,8 +57,6 @@ class CallAudio:
             self.overflow = True
             self.pcm.clear()
             return
-        if not self.pcm:
-            self.played_at_start = self.played.copy()
         self.pcm.extend(pcm)
         if speech:
             self.last_voice = len(self.pcm)
@@ -70,12 +68,20 @@ class CallAudio:
         self.turn = entry.turn_id
 
     def finish_turn(self, entry, responses):
-        if self.turn == entry.turn_id and not self.overflow and self.voice_frames >= MIN_FRAMES:
-            previous = f'turn_{int(entry.turn_id.split("_")[-1]) - 1}'
-            questions = [q for q in responses.values() if q.turn_id == previous and q.final
-                         and not q.interrupted and q.text.strip() and q.message_id in self.played_at_start]
-            if len(questions) == 1:
-                self.pairs.append((questions[0].message_id, entry.message_id, bytes(self.pcm[:self.last_voice])))
+        samples = bytes(self.pcm[:self.last_voice])
+        if (self.turn == entry.turn_id and not self.overflow and self.voice_frames >= MIN_FRAMES
+                and len(samples) >= MIN_FRAMES * FRAME.size and entry.text.strip()):
+            turn_number = int(entry.turn_id.split('_')[-1])
+            candidates = [(order,reply) for order,reply in enumerate(responses.values())
+                          if reply.role == 'assistant' and reply.final and reply.text.strip()
+                          and reply.turn_id.split('_')[-1].isdigit()
+                          and int(reply.turn_id.split('_')[-1]) < turn_number
+                          and reply.message_id not in self.used_questions]
+            if candidates:
+                candidates.sort(key=lambda item:(int(item[1].turn_id.split('_')[-1]),item[0]),reverse=True)
+                question = next((reply for _,reply in candidates if not reply.interrupted), candidates[0][1])
+                self.pairs.append((question.message_id, entry.message_id, samples))
+                self.used_questions.add(question.message_id)
                 del self.pairs[:-3]
         self.reset()
 
@@ -97,7 +103,7 @@ class SegaVoiceJob(Base):
 def extractor_config():
     from ..deployment import edge
     from ..private_temp import volatile_available
-    if edge() and not volatile_available():return None
+    if edge() and os.name != 'nt' and not volatile_available():return None
     path = os.getenv('ROBOT_CARE_SEGA_EXTRACTOR_CONFIG')
     if not path:
         return None
@@ -157,7 +163,8 @@ def enqueue(uid, sid, capture, *, strict=False):
         for question_key, answer_key, samples in capture.pairs:
             question, answer = messages.get(question_key), messages.get(answer_key)
             if (not question or not answer or question.role != 'assistant' or answer.role != 'user'
-                    or question.playback_status == 'interrupted'
+                    or not question.content.strip() or not answer.content.strip()
+                    or len(samples) < MIN_FRAMES * FRAME.size or len(samples) % 2
                     or not last < question.sequence_no < answer.sequence_no):
                 continue
             pairs.append(dict(question_id=question.id, answer_id=answer.id, offset=len(pcm), size=len(samples)))
@@ -179,6 +186,21 @@ def infer(config, inputs, audio):
     python, _ = sega.config()
     env = {key: val for key, val in os.environ.items() if not any(
         word in key.upper() for word in ('KEY','TOKEN','PASSWORD','SECRET','DATABASE_URL'))}
+    if os.name == 'nt':
+        import struct
+        source=json.dumps(inputs,ensure_ascii=False).encode('utf-8')
+        payload=struct.pack('!I',len(source))+source+audio
+        result=subprocess.run([str(python),'-X','utf8',str(sega.BACKEND/'tools/sega_extract.py'),
+            '--pipe',str(config)],input=payload,env=env,capture_output=True,timeout=120,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if result.returncode or not result.stdout or len(result.stdout)>16*1024*1024:
+            return {'status':'failed','error_type':'feature_extraction_failed'}
+        value=sega.execute(features_bytes=result.stdout)
+        if value['status']=='succeeded':
+            value['source_kind']='automatic_voice_experimental'
+            value['automatic_questionnaire_trigger']=True
+            value['feature_sha256']=hashlib.sha256(result.stdout).hexdigest()
+        return value
     from ..private_temp import sensitive_directory
     with sensitive_directory('sega-voice-') as directory:
         path = Path(directory)
@@ -193,6 +215,7 @@ def infer(config, inputs, audio):
         value = sega.execute(features=bundle)
         if value['status'] == 'succeeded':
             value['source_kind'] = 'automatic_voice_experimental'
+            value['automatic_questionnaire_trigger'] = True
             value['feature_sha256'] = hashlib.sha256(bundle.read_bytes()).hexdigest()
         return value
 
@@ -205,15 +228,20 @@ def revision(db, rid):
 def step():
     config = extractor_config()
     timestamp = time.time()
+    expired = (SegaVoiceJob.audio.is_not(None), SegaVoiceJob.expires <= timestamp)
+    ready = [SegaVoiceJob.state.in_(('pending', 'running')), SegaVoiceJob.lease <= timestamp]
+    if config is not None and not allowed_for(False):
+        ready.append(SegaVoiceJob.is_test.is_(True))
+    with transaction(False) as db:
+        ids = db.query(SegaVoiceJob.session_id)
+        if ids.filter(*expired).first() is None and (config is None or ids.filter(*ready).first() is None):
+            return False
     with transaction(True) as db:
-        db.query(SegaVoiceJob).filter(SegaVoiceJob.audio.is_not(None), SegaVoiceJob.expires <= timestamp).update(
+        db.query(SegaVoiceJob).filter(*expired).update(
             {SegaVoiceJob.state: 'expired', SegaVoiceJob.audio: None, SegaVoiceJob.inputs: {}, SegaVoiceJob.token: None})
         if config is None:
             return False
-        jobs = db.query(SegaVoiceJob).filter(SegaVoiceJob.state.in_(('pending', 'running')), SegaVoiceJob.lease <= timestamp)
-        if not allowed_for(False):
-            jobs = jobs.filter_by(is_test=True)
-        job = jobs.order_by(SegaVoiceJob.session_id).first()
+        job = db.query(SegaVoiceJob).filter(*ready).order_by(SegaVoiceJob.session_id).first()
         if not job:
             return False
         sid, token, audio = job.session_id, uuid4().hex, job.audio
@@ -249,20 +277,26 @@ def step():
         else:
             job.state = 'failed'
         owner, is_test = job.owner, job.is_test
-    from .collection_plan import prepare_sega_plan
-    prepare_sega_plan(owner, is_test)
+        from .care_status import sega_risk_positive
+        positive = job.state == 'succeeded' and sega_risk_positive(job.result)
+    if positive:
+        from .collection_plan import prepare_sega_plan
+        prepare_sega_plan(owner, is_test)
     return True
 
 
 def run(stop):
+    delay=2
     while not stop.is_set():
         try:
-            if step():
-                continue
-        except Exception:
-            # Preserve pending jobs for the next poll without logging private inputs.
-            log.warning('sega_voice_poll_failed')
-        stop.wait(2)
+            processed=step()
+        except Exception as error:
+            # Preserve jobs and never log raw private inputs/SQL.
+            log.warning('sega_voice_poll_retry error_type=%s backoff_seconds=%s',type(error).__name__,delay)
+            stop.wait(delay);delay=min(30,delay*2)
+            continue
+        delay=2
+        if not processed:stop.wait(2)
 
 
 def followup(uid, is_test):

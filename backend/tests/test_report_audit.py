@@ -7,7 +7,7 @@ from app.schemas import ProfileUpdate
 from app.user_profiles import replace_profile
 from app.care.template_report import emotion_chart
 from app.care.report_advice import advice
-from app.care.composite_score import calculate
+from app.care import report_advice
 from test_template_report import call,classify,CUT,P
 from test_care_management import manager  # noqa: F401
 
@@ -101,13 +101,160 @@ def test_central_only_permits_new_audited_contact_action_not_other_management_wr
     assert manager.request('PUT','/api/auth/profile',json=CONTACT).status_code==403
 
 
-def test_safety_advice_overrides_low_combined_and_positive_chart():
-    output=advice(calculate({('PHQ-9',1):0}),[],{'points':[{'score':100}]},
-        {'daily_function':{'status':'not_mentioned'}},True)
-    assert '人工联系' in output[0] and '不等待' in output[1]
-    output=advice(calculate({}),[],{'points':[{'score':100},{'score':0}]},
-        {'daily_function':{'status':'not_mentioned'}},False)
-    assert any('表达' in s for s in output)
+def test_advice_matches_sleep_and_fluctuation_with_incomplete_information():
+    signals = [
+        {'key': 'sleep', 'confirmed': True, 'label': '睡眠困扰'},
+        {'key': 'fatigue', 'confirmed': False},
+        {'key': 'fluctuation', 'confirmed': True},
+    ]
+    assert advice({'score_kind': 'estimated'}, signals, {}, {}, False) == [
+        '建议持续关注用户的睡眠困扰、情绪波动，'
+        '适当提供规律作息与睡眠调节建议、情绪关怀与倾听安抚支持。'
+        '当前评估信息尚不完整，可通过后续交互进一步完善。'
+        '本评估结果仅作为心理健康关怀与辅助参考，不作为临床诊断依据。'
+    ]
+
+
+def test_advice_deduplicates_signals_and_describes_complete_information():
+    signals = [{'key': key, 'confirmed': True} for key in ('self_criticism', 'sleep', 'sleep')]
+    assert advice({'score_kind': 'complete'}, signals, {}, {}, False) == [
+        '建议持续关注用户的自我否定、睡眠困扰，'
+        '适当提供正向肯定与心理疏导建议、规律作息与睡眠调节建议。'
+        '当前本轮评估信息已基本完整，可结合后续日常交互持续跟进。'
+        '本评估结果仅作为心理健康关怀与辅助参考，不作为临床诊断依据。'
+    ]
+
+
+def test_advice_keeps_all_confirmed_focus_points_but_caps_measures():
+    keys = ('sleep', 'interest', 'fatigue', 'fluctuation', 'self_criticism', 'withdrawal')
+    signals = [{'key': key, 'confirmed': True} for key in keys]
+    paragraph, = advice({}, signals, {}, {}, False)
+    assert paragraph.startswith('建议持续关注用户的睡眠困扰、兴趣下降、疲倦无力、情绪波动、自我否定、社交退缩，')
+    assert '适当提供规律作息与睡眠调节建议、情绪关怀与日常活动陪伴、适度休息与减压放松建议。' in paragraph
+    assert '温和陪伴与亲友沟通支持' not in paragraph
+
+
+def test_advice_without_confirmed_signals_stays_positive_despite_chart_or_score():
+    signals = [{'key': 'sleep', 'confirmed': False}]
+    paragraph, = advice(
+        {'score_kind': 'complete', 'score': 25}, signals, {'points': [{'score': 100}, {'score': 0}]},
+        {'daily_function': {'status': 'recorded'}}, False,
+    )
+    assert paragraph.startswith('当前对话未见明显风险信号。建议继续保持规律作息')
+    assert '积极体验' in paragraph and '睡眠调节' not in paragraph
+    assert '消极表达' not in paragraph and '不作为临床诊断依据' in paragraph
+
+
+@pytest.mark.parametrize('safety_checked,support,other', [
+    (True, True, 'sleep'), (True, False, 'withdrawal'), (False, True, None),
+])
+def test_safety_advice_stays_first_despite_low_score_and_positive_chart(safety_checked, support, other):
+    signals = [{'key': 'safety', 'confirmed': safety_checked, 'label': '自伤相关表达（需单独核实）'}]
+    if other:
+        signals.append({'key': other, 'confirmed': True})
+    paragraph, = advice({'score_kind': 'estimated', 'score': 0}, signals, {'points': [{'score': 100}]}, {}, support)
+    focus = {'sleep': '自伤相关表达、睡眠困扰', 'withdrawal': '自伤相关表达、社交退缩', None: '自伤相关表达'}[other]
+    assert paragraph.startswith(f'建议优先关注用户的当前安全状况及{focus}')
+    assert '尽快核实情况并人工联系紧急联系人' in paragraph
+    assert '专业心理与医疗支持' in paragraph and '当前评估信息尚不完整' in paragraph
+
+
+def test_advice_uses_displayed_labels_and_strips_parenthetical_notes():
+    signals = [{'key': 'interest', 'label': '兴趣下降（来源说明）', 'confirmed': True},
+               {'key': 'sleep', 'label': '睡眠困扰', 'confirmed': True},
+               {'key': 'safety', 'label': '自伤相关表达（需单独核实）', 'confirmed': True}]
+    paragraph, = advice({}, signals, {}, {}, True)
+    assert paragraph.startswith('建议优先关注用户的当前安全状况及兴趣下降、睡眠困扰、自伤相关表达，')
+    assert '来源说明' not in paragraph and '需单独核实' not in paragraph
+    assert report_advice.checked_signals([{'key': 'interest', 'label': '自定义兴趣信号', 'confirmed': True}]) == {
+        'interest': '自定义兴趣信号',
+    }
+
+
+@pytest.fixture
+def mock_advice_provider(monkeypatch):
+    monkeypatch.setenv('APP_ENV', 'development')
+    monkeypatch.setenv('ROBOT_CARE_REPORT_ADVICE_LLM', 'true')
+    monkeypatch.setattr(report_advice, 'model_configuration',
+                        lambda: {'provider': 'doubao_realtime', 'model': 'mock', 'timeout': 15})
+
+
+def advice_dto(*keys):
+    signals = [{'key': key, 'confirmed': True} for key in keys]
+    sections = {'daily_function': {'text': '用户自述：“我叫虚构姓名，在示例地址工作，联系电话13800000000。”',
+                                  'source_record_ids': [123456]}}
+    combined = {'score_kind': 'estimated'}
+    return {'signals': signals, 'summary_sections': sections, 'combined_score': combined, 'support_notice': False,
+            'emotion_trend': {'points': [{'score': 30}]}, 'user_turns': 1, 'source_snapshot_hash': 'a' * 64,
+            'suggestions': advice(combined, signals, {}, sections, False)}
+
+
+def test_model_advice_inserts_only_valid_measures_and_projects_private_context(mock_advice_provider, monkeypatch):
+    async def request(config, field, facts):
+        assert field == 'measures' and facts['checked_labels'] == ['睡眠困扰', '自我否定']
+        assert facts['summary_sections']['daily_function'] == '提及工作或学习安排。'
+        assert facts['emotion_trend'] == '表达偏消极'
+        assert all(token not in str(facts) for token in ('虚构姓名', '示例地址', '13800000000', '123456', 'source_record_ids'))
+        return '{"measures":"适当提供睡前放松练习与记录日常小成就的建议。"}'
+    monkeypatch.setattr(report_advice, 'request_fragment', request)
+    paragraphs, provider, model = report_advice.generate_advice(advice_dto('sleep', 'self_criticism'))
+    assert paragraphs == [
+        '建议持续关注用户的睡眠困扰、自我否定，适当提供睡前放松练习与记录日常小成就的建议。'
+        '当前评估信息尚不完整，可通过后续交互进一步完善。' + report_advice.DISCLAIMER
+    ]
+    assert (provider, model) == ('doubao_realtime', 'mock')
+
+
+def test_model_positive_advice_strips_duplicate_disclaimer(mock_advice_provider, monkeypatch):
+    wording = '愿意留意自己的生活节奏就是值得肯定的尝试，可以继续留一点时间给喜欢的活动。'
+
+    async def request(config, field, facts):
+        assert field == 'positive_advice' and facts['checked_labels'] == []
+        return '{"positive_advice":"' + wording + report_advice.DISCLAIMER + '"}'
+    monkeypatch.setattr(report_advice, 'request_fragment', request)
+    paragraphs, _, _ = report_advice.generate_advice(advice_dto())
+    assert paragraphs == [wording + report_advice.DISCLAIMER]
+
+
+@pytest.mark.parametrize('raw', [None, '{"measures":"建议确诊焦虑症后安排进一步调节支持"}',
+    '{"measures":"' + '日常支持' * 14 + '"}', '{"measures":"估算18分后提供日常放松调节与陪伴支持"}',
+    '{"measures":"适当休息和睡眠调节支持\n结合日常陪伴"}',
+    '{"measures":"规律作息和睡前放松练习与日常支持","extra":true}'],
+    ids=['timeout', 'diagnosis', 'too-long', 'number', 'newline', 'extra-field'])
+def test_advice_provider_failure_returns_rule_paragraph(mock_advice_provider, monkeypatch, raw):
+    from app.care import report_advice_cache
+
+    async def request(*args):
+        if raw is None:
+            raise TimeoutError
+        return raw
+
+    def no_write(*args):
+        pytest.fail('Invalid model output must not enter the cache')
+
+    monkeypatch.setattr(report_advice, 'request_fragment', request)
+    monkeypatch.setattr(report_advice_cache, 'read_cached', lambda key: None)
+    monkeypatch.setattr(report_advice_cache, 'store_cached', no_write)
+    dto = advice_dto('sleep')
+    assert report_advice_cache.resolve_advice(dto, allow_generate=True) is dto
+
+
+def test_positive_model_cannot_invent_risk_and_safety_never_calls_provider(mock_advice_provider, monkeypatch):
+    calls = []
+
+    async def request(config, field, facts):
+        calls.append(field)
+        return '{"positive_advice":"建议关注突然出现的风险和危险信号，再与亲友保持沟通并安排适当休息。"}'
+
+    monkeypatch.setattr(report_advice, 'request_fragment', request)
+    assert report_advice.generate_advice(advice_dto()) is None
+    assert report_advice.generate_advice(advice_dto('safety')) is None
+    monkeypatch.setenv('ROBOT_CARE_REPORT_ADVICE_LLM', 'false')
+    assert report_advice.generate_advice(advice_dto('sleep')) is None
+    monkeypatch.setenv('ROBOT_CARE_REPORT_ADVICE_LLM', 'true')
+    monkeypatch.setenv('APP_ENV', 'test')
+    assert report_advice.generate_advice(advice_dto('sleep')) is None
+    assert calls == ['positive_advice']
 
 
 def test_missing_contact_blocks_voice_before_cloud_connection(actors,monkeypatch):

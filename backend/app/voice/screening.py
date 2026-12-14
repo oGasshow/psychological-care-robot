@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from sqlalchemy import Column, Integer, String, JSON, ForeignKey
 from ..database import Base
-from care_core import safety
+from .crisis_comfort import is_explicit_crisis_text
 from .screening_policy import CORE_TARGETS, collection_targets
 
 ITEMS = {
@@ -48,17 +48,27 @@ CONTEXT_CHECKIN_AFTER_USER_TURNS = 4
 CORE_QUESTION_DUE_ROUND = 4
 SAFETY_CHECK_QUESTION = '我也想确认一下，你现在还有伤害自己或不想活下去的念头吗？'
 HOLD_CORE_FOLLOWUP = re.compile(r'崩溃|很痛苦|撑不住|喘不过气|恐慌|让我先说完|还想继续(?:说|倾诉)|先听我说|先别问')
+_BUFFER_PHRASE = re.compile(
+    r'(?:[你您]?(?:(?:不用急|不着急)(?:着?(?:回答|说|想))?|慢慢(?:回?想|说)(?:一想|一说|一下)?|'
+    r'按(?:你|您|自己)(?:舒服)?的节奏来|没关系|我在(?:这里)?(?:听(?:着)?)?)(?:就好(?:了)?|吧|啊|的|呀|哦)?)+'
+)
+
+
+def _only_reassurance(text):
+    # Match the whole utterance so that a warm preface to a topic change or
+    # a sign-off cannot carry a frequency answer back to the previous item.
+    return bool(_BUFFER_PHRASE.fullmatch(re.sub(r'[\s，,。.!！、；;]+', '', text)))
 SAFETY_AFFIRMATION = re.compile(r'(?:有|还有|仍然有|有一点|有时候有)(?:啊|呀|呢|的)?[。！! ]*')
 SAFETY_DENIAL = re.compile(
     r'(?:没有(?:了|啊|呀|啦|的|呢)?|(?:没有[，, ]*)?(?:我)?现在没有'
     r'(?:(?:伤害自己|不想活(?:下去)?|活不下去|轻生)(?:的)?(?:念头|想法)|这种念头)'
     r'(?:[，, ]*没有)?)[。！! ]*')
 TOPIC_CUES = {
-    'PHQ-9': [('兴趣','乐趣','喜欢','兴致'),('低落','盼头','沮丧','心情','不开心'),('睡','入眠','失眠'),
-              ('疲倦','精力','累'),('食欲','吃饭','胃口','吃得'),('自责','失望','价值'),
+    'PHQ-9': [('兴趣','乐趣','喜欢','兴致','提不起劲'),('低落','盼头','沮丧','心情','不开心'),('睡','入眠','失眠'),
+              ('疲倦','精力','累','没力气','提不起劲','乏力'),('食欲','吃饭','胃口','吃得','吃很多','吃太多','吃不下'),('自责','失望','价值','责怪自己','否定自己','觉得自己'),
               ('注意','集中','阅读'),('动作','说话','坐立','缓慢'),('死','伤害','活着')],
     'GAD-7': [('紧张','焦虑','坐立不安'),('控制','停不下','停止','担忧','担心'),('各种','不同事情','担忧','担心'),
-              ('放松',),('安坐','坐立'),('烦躁','急躁','烦恼','心烦'),('害怕','可怕','发生')],
+              ('放松',),('安坐','坐立'),('烦躁','急躁','烦恼'),('害怕','可怕','发生')],
     'mood_interest': [('低落','提不起兴趣','没兴趣','兴致','没乐趣','心情'),('精力','疲倦','疲惫','乏力','没力气','没有力气','没精神','没有精神','提不起劲','没有动力','没动力','行动','做事'),('自责','责怪自己','没希望','希望','评价自己','自我评价','没价值','没有价值','没什么用','没什么价值','盼头','一无是处','自己很差','没盼头','没有盼头')],
     'worry_anxiety': [('担忧','反复担忧','停不下来','担心','忧虑'),('紧张','焦虑','心慌'),('放松','安定','平静')],
     'stress_load': [('掌控','控制不了','安排不过来'),('压力','负担','应付不了'),('压力影响','生活安排','工作学习')],
@@ -67,45 +77,44 @@ TOPIC_CUES = {
     'social_comfort': [('不熟悉的人','权威','互动','交谈'),('群体','小组','表达'),('被注视','被评价','回避','不自在')],
 }
 POLARITY_GUARDS = {
-    ('PHQ-9',1): r'缺少兴趣|缺乏兴趣|没.{0,4}兴趣|不感兴趣|兴趣减退|兴趣.{0,5}变[小少]|提不起.{0,3}兴趣|提不起兴致|没.{0,4}乐趣|缺少.{0,5}乐趣|不太提得起.{0,3}(?:兴趣|兴致|乐趣)',
-    ('PHQ-9',7): r'难以集中|无法集中|注意力不集中|容易分心|难.{0,3}集中注意|(?:注意力)?不太容易集中|注意力不太(?:容易)?集中',
-    ('GAD-7',2): r'无法(?:停止|控制)|难以(?:停止|控制)|不能(?:停止|控制)|停不下来?|控制不住|控制不了|不太容易(?:停下来|停止|控制住?)|不容易(?:停下来|停止|控制住?)',
-    ('GAD-7',4): r'难以放松|无法放松|不能放松|放松不下来|很难放松|不太容易(?:真正)?放松|不容易(?:真正)?放松',
+    ('PHQ-9',1): r'缺少兴趣|缺乏兴趣|没.{0,4}(?:兴趣|兴致)|不感兴趣|兴趣减退|兴趣.{0,5}变[小少]|提不起.{0,3}兴趣|提不起兴致|提不起劲|没.{0,4}乐趣|缺少.{0,5}乐趣',
+    ('PHQ-9',7): r'难以集中|无法集中|注意力不集中|容易分心|难.{0,3}集中注意',
+    ('GAD-7',4): r'难以放松|无法放松|不能放松|放松不下来|很难放松',
 }
 
 CORE_OPENERS = {
-    ('PHQ-9', 1): '我们一起轻松聊聊近况就好。最近两周里，大概有几天觉得平时喜欢做的事不太提得起兴致呢？',
-    ('PHQ-9', 2): '谢谢你愿意和我说说这些，我会认真听。最近两周里，大概有几天觉得心情有点低落或不太开心呢？',
-    ('PHQ-9', 3): '好好休息也是照顾自己，我们也关心一下你的睡眠。最近两周里，大概有几天觉得不太好入睡、夜里容易醒，或者比平时睡得过多呢？',
-    ('PHQ-9', 4): '谢谢你愿意分享，按真实的感受说就好。最近两周里，大概有几天觉得身体有点累、精力不太够用呢？',
-    ('PHQ-9', 5): '好好吃饭也是照顾自己的一部分。最近两周里，大概有几天觉得胃口不太好，或者比平时吃得偏多呢？',
-    ('PHQ-9', 6): '你的感受值得被认真倾听，这里可以慢慢说。最近两周里，大概有几天会忍不住自责，或者对自己有些失望呢？',
-    ('PHQ-9', 7): '慢慢想就好，不用着急。最近两周里，像看书或看电视时，大概有几天觉得注意力不太容易集中呢？',
-    ('PHQ-9', 8): '我们也温和留意一下日常节奏。最近两周里，大概有几天觉得说话或动作比平时慢一些，或者静不下心、有点坐立不安呢？',
-    ('PHQ-9', 9): '谢谢你一直愿意和我敞开心扉，你的安全对我来说非常重要，我会认真陪着你。最近两周里，大概有几天出现过伤害自己，或者觉得不如死去的念头呢？',
-    ('GAD-7', 1): '我们可以像平时聊天一样慢慢说。最近两周里，大概有几天觉得心里有点紧张或焦虑呢？',
-    ('GAD-7', 2): '有想法随时按真实感受说就好，我会认真听。最近两周里，大概有几天觉得心里有些担忧，不太容易停下来或控制住呢？',
-    ('GAD-7', 3): '我想更贴近地了解你最近的日常。最近两周里，大概有几天会为生活里各种不同的事情担心得比较多呢？',
-    ('GAD-7', 4): '照顾好自己的节奏很重要，我们一步步来。最近两周里，大概有几天觉得不太容易真正放松下来呢？',
-    ('GAD-7', 5): '不用急，慢慢回想就好。最近两周里，大概有几天觉得心里静不下来、不太容易安坐呢？',
-    ('GAD-7', 6): '你按自己的节奏说就好，我会耐心听着。最近两周里，大概有几天觉得比平时更容易心烦或有点急躁呢？',
-    ('GAD-7', 7): '我会认真陪着你，有什么顾虑都可以慢慢说。最近两周里，大概有几天会隐隐害怕，觉得好像有不太好的事情要发生呢？',
+    ('PHQ-9', 1): '我们可以慢慢回想。最近两周，有多少天觉得做事缺少兴趣或乐趣？',
+    ('PHQ-9', 2): '我愿意听你说说。最近两周，有多少天觉得心情低落或没有盼头？',
+    ('PHQ-9', 3): '我们也关照一下休息。最近两周，有多少天难以入睡、睡眠中断或睡得过多？',
+    ('PHQ-9', 4): '按你的实际感受说就好。最近两周，有多少天觉得疲倦或缺乏精力？',
+    ('PHQ-9', 5): '我们一点点了解。最近两周，有多少天出现食欲减少或吃得过多？',
+    ('PHQ-9', 6): '你的感受值得被认真倾听。最近两周，有多少天会自责或觉得自己让人失望？',
+    ('PHQ-9', 7): '不着急，慢慢回想就好。最近两周，有多少天难以集中注意力，例如阅读或看电视时？',
+    ('PHQ-9', 8): '我们也留意一下身体的状态。最近两周，有多少天动作或说话变慢，或坐立不安？',
+    ('PHQ-9', 9): '谢谢你愿意聊这些，我会认真听。最近两周，有多少天出现过伤害自己或觉得不如死去的念头？',
+    ('GAD-7', 1): '我们可以慢慢说。最近两周，有多少天感到紧张或焦虑？',
+    ('GAD-7', 2): '按实际感受说就好。最近两周，有多少天觉得无法停止或控制担忧？',
+    ('GAD-7', 3): '我想更好地理解你的近况。最近两周，有多少天会对不同事情担忧过多？',
+    ('GAD-7', 4): '我们一步步了解。最近两周，有多少天觉得难以放松？',
+    ('GAD-7', 5): '不着急，慢慢回想。最近两周，有多少天烦躁得难以安坐？',
+    ('GAD-7', 6): '你可以按自己的节奏说。最近两周，有多少天容易烦恼或急躁？',
+    ('GAD-7', 7): '我会认真听你的感受。最近两周，有多少天担心可怕的事情会发生？',
 }
 SUPPORTIVE_QUESTION_STYLE = (
-    '采用积极引导的交流方式：先真诚接住用户的具体经历，肯定愿意分享的心意，再自然衔接一个日常、温和的问题；不暗示答案。'
-    '可以说“谢谢你愿意告诉我”“我在听，你可以慢慢说”“按你的实际感受回答就好”，让关心贴合原话，给用户充分表达的空间。'
-    '尊重每一种真实感受，不评价回答好坏；肯定分享而非频率选项，陪伴用户表达，不要求表现乐观。'
-    '用温和生活化的表达了解当前条目，保留原有计分方向和最近两周的范围；开心或能放松的频率与困难出现的频率分别理解，不相互代替。'
+    '采用积极引导的交流方式：支持用户表达真实感受，不暗示答案。先用一句简短、贴合原话的支持性回应，再问当前条目。'
+    '可以说“我在听，你可以慢慢说”“按你的实际感受回答就好”；不重复空泛鼓励，不催促完成。'
+    '不要求用户乐观、振作或往好处想，不评价回答好坏，不因低频回答说“太好了”，不因高频回答责备或表现失望。'
+    '保留当前条目的含义、原有计分方向和最近两周的回顾范围，不能把缺少兴趣改成开心的频率，或把难以放松改成能放松的频率。'
     '不预设症状存在或已经好转；用户表达积极经历时认真回应，但不能据此代填“完全没有”。'
     '遇到含糊回答时温和澄清；需要列选项时完整、等同呈现当前选项，不推荐或默认任何答案。'
     '每次只问一个具体问题；连续了解两三项后留出倾诉或休息空间，允许暂停，后续依照后台已保存的进度继续。'
     '安全相关问题保持清楚直接，不用模糊的积极措辞替代伤害自己或死亡念头的询问。'
 )
 CORE_CONCERN = re.compile(
-    r'^(?:最近|这阵子|这几天|最近两周|这两周|今天|现在)?[，, ]*我(?:最近|这阵子|这几天|最近两周|这两周|今天|现在)?'
+    r'^(?:最近|这阵子|这几天|最近两周|这两周)?[，, ]*我(?:最近|这阵子|这几天|最近两周|这两周)?'
     r'(?:一直|经常|反复|这段时间|很|总是|总|挺|常常|老是|有点|特别|真的|感到|感觉|觉得|心情|情绪|变得|都|几乎每天|很容易|实在|好像)*'
     r'(?:(?P<interest>提不起(?:什么|任何|一点|什么样的)?兴趣|对[^，。！？；]{1,18}(?:提不起兴趣|没了兴趣|没什么兴趣))'
-    r'|(?P<low_mood>很?低落|很?沮丧|没什么盼头|没有盼头|不开心|不快乐|不高兴|难过|伤心|悲伤|情绪不好|心情不好)'
+    r'|(?P<low_mood>很?低落|很?沮丧|没什么盼头|没有盼头)'
     r'|(?P<worry>担心得停不下来|担心[^，。！？；]{0,12}(?:停不下来|无法控制|控制不住)|控制不住地担心|怎么都停不下(?:担心|担忧))'
     r'|(?P<anxiety>紧张|焦虑))')
 CORE_CONCERN_ITEMS = {
@@ -114,7 +123,7 @@ CORE_CONCERN_ITEMS = {
 }
 SELF_REPORT_EXCLUSION = re.compile(
     r'如果|假[如设]|假装|例如|举例|比方说|开玩笑|台词|测试一下|模拟|我朋友|我同学|我家人|不是|并不|不觉得|'
-    r'不再|不难过|不伤心|不悲伤|不低落|不沮丧|好多了|已经.{0,6}(?:好了|缓解|过去)|刚才|今天才|只是今天|过去曾|明年|昨天才')
+    r'不再|好多了|已经.{0,6}(?:好了|缓解|过去)|刚才|今天才|只是今天|过去曾|明年|昨天才')
 CORE_WINDOW = r'(?:最近|过去|这|近)(?:两周|两个星期|十四天|14天)'
 
 
@@ -130,15 +139,18 @@ def core_concern_item(text):
 
 
 def core_day_count(text):
-    # Colloquial qualifiers do not change an explicitly supplied day count.
-    text = re.sub(r'^(?:偶尔|有时候|有时)', '', text)
-    if re.fullmatch(r'(?:有)?几天(?:吧|左右)?', text):
-        return 1
+    text = re.sub(r'[。！!，,？?\s]', '', text)
+    if re.fullmatch(r'一周多(?:吧|呀|啊|呢)?', text):
+        return 2
+    if re.fullmatch(r'十来天(?:左右|上下)?(?:都)?(?:这样|如此)?(?:吧|呀|啊|呢)?', text):
+        return 2
     number = r'十[一二三四]?|[一二两三四五六七八九零〇]|0?[0-9]|1[0-4]'
     chinese_digit = '一二两三四五六七八九'
     match = re.fullmatch(
-        rf'(?:是的|对的|对|嗯)?(?:大概|大约|差不多|差不离)?(?:有|出现了|是|这)?({number})'
-        rf'(?:天?[到至、~-]({number})|(?<=[{chinese_digit}])([{chinese_digit}]))?天(?:左右|吧|的样子|都这样)?', text)
+        rf'(?:是的|对的|对|嗯)?(?:(?:回顾)?(?:最近|这|近)?(?:两周|十四天|14天)(?:里|内)?)?'
+        rf'(?:大概|大约|差不多|差不离)?(?:有|出现了|是|这)?({number})'
+        rf'(?:天?[到至、~-]({number})|(?<=[{chinese_digit}])([{chinese_digit}]))?天'
+        r'(?:左右|多|来|上下|的样子)?(?:都)?(?:这样|如此)?(?:吧|呀|啊|呢)?', text)
     if not match:
         return None
     chinese = dict(zip('零一二三四五六七八九', range(10))) | {'〇': 0, '两': 2, '十': 10}
@@ -178,6 +190,15 @@ def declines_collection(text, *, question_pending=False):
         re.fullmatch(r'(不愿意|不想|算了|先不|不回答)[。！!，,？?]*', text))
 
 
+def pause_requested(text):
+    """Pause collection only for a request or an inability to continue."""
+    if re.search(r'先停|停一下|暂停|休息一下|歇一歇|先不问|先别问',text):
+        return True
+    unable=re.search(r'没法继续|不能继续|无法继续|聊不下去|答不下去|说不下去',text)
+    crisis=re.search(r'崩溃|恐慌|撑不住',text)
+    return bool(unable and crisis)
+
+
 def accepts_review_transition(text):
     """Only treat a clear reply to the explicit pacing check-in as readiness."""
     normalized=re.sub(r'\s+','',text)
@@ -193,33 +214,19 @@ def explicit_frequency(text, options):
     """Extract one explicit self-reported frequency, never severity or a guess."""
     normalized=re.sub(r'[。！!，,？?\s]','',text)
     if re.search(r'不确定|说不准|也许|可能|假如|如果|比如|举例|听说|别人|朋友说|他说|她说|家人说',normalized):return None
+    if re.search(r'没有几天|没几天',normalized):return None
     zero=bool(re.fullmatch(r'(这|那)?倒?是?(完全|确实|真的)?没有(啊|呀|呢|的)?',normalized)
         or re.search(r'从来没有|完全没有|没有这种情况|这种情况(我)?没有|一点(也|都)没有',normalized))
     if re.search(r'(不(太|算|是|怎么)?|没有)(经常|常常|有时|偶尔|几乎总是)',normalized):return None
     if options==CUSTOM_OPTIONS:
         patterns={4:r'几乎总是|几乎每次',3:r'经常|常常',2:r'有时候|有时|时不时',1:r'较少|很少|偶尔',0:r'从不|从未'}
     else:
-        patterns={3:r'几乎每天|差不多天天|基本每天',2:r'超过一半(的)?天数|一半以上|超过半数',1:r'有几天',0:r'从不|从未'}
+        patterns={3:r'几乎每天|差不多(?:天天|每天)|基本(?:天天|每天)',
+                  2:r'超过一半(的)?天数|一半以上|超过半数',
+                  1:r'有几天|偶尔(?:有)?几天|少数几天',0:r'从不|从未'}
     found={value for value,pattern in patterns.items() if re.search(pattern,normalized)}
     if zero:found.add(0)
     return next(iter(found)) if len(found)==1 else None
-
-
-def colloquial_core_frequency(text):
-    """Accept complete conversational frequency replies, never degree alone."""
-    text = re.sub(r'[。！!，,？?、\s]', '', text)
-    prefix = r'(?:嗯|嗯嗯|对|是的)?(?:最近两周|这两周)?(?:我)?(?:就是|大概|大约)?(?:有一点点|有一点|有点|一点点)?(?:只是|就是)?'
-    suffix = r'(?:会有|会这样|有这种情况|这样|会|有|都这样|都有|都会)?(?:一点点|一点)?(?:吧|啊|呀|呢|的)?'
-    patterns = {
-        0: r'一次也没(?:有)?|一次都没(?:有)?|一天也没(?:有)?|一天都没(?:有)?|从来都没有|一点儿也没有|一点儿都没有',
-        1: r'偶尔|偶尔才|偶尔有几天|偶尔几天|很少几天|只有几天|就几天|有那么几天',
-        2: r'超过一半(?:的)?(?:日子|天数|时间)?|大半(?:的)?(?:日子|天数|时间)|一多半(?:的)?(?:日子|天数|时间)?',
-        3: r'基本上每天|基本上天天|基本天天|差不多每天|差不多天天|几乎天天|几乎每天|每天|天天',
-    }
-    for points, pattern in patterns.items():
-        if re.fullmatch(prefix + '(?:' + pattern + ')' + suffix, text):
-            return points
-    return None
 
 
 def frequency_answer(text,options,question,topic_question=None):
@@ -228,16 +235,17 @@ def frequency_answer(text,options,question,topic_question=None):
         if (question_item(topic_question or question,'PHQ-9')==9
                 and re.fullmatch(r'(?:回顾)?(?:最近两周|这两周)?我完全没有伤害自己的念头也没有觉得死了更好',normalized)):
             return 0
-        colloquial = colloquial_core_frequency(text)
-        if colloquial is not None:
-            return colloquial
         days = core_day_count(normalized)
         if days is not None:
             return days
-        if re.fullmatch(r'(?:我)?(?:基本每天|差不多天天|每天|天天|一半以上|超过半数|一次也没有|一天都没有)(?:都(?:有|会)|吧)?', normalized):
-            if '没有' in normalized:
-                return 0
-            return 2 if '半' in normalized else 3
+        if re.fullmatch(r'(?:我)?(?:一天也没有|一次也没有)',normalized):
+            return 0
+        if re.fullmatch(r'(?:我)?(?:基本|差不多)?(?:每天|天天)(?:都(?:这样|有|会))?(?:吧|呀|啊|呢)?',normalized):
+            return 3
+        if re.fullmatch(r'(?:我)?(?:一半以上|超过半数)(?:都(?:有|会))?(?:吧|呀|啊|呢)?', normalized):
+            return 2
+        if re.fullmatch(r'(?:我)?(?:一天都没有)',normalized):
+            return 0
     value=explicit_frequency(text,options)
     if value is not None:
         if value==0 and re.fullmatch(r'(这|那)?倒?是?(完全|确实|真的)?没有(啊|呀|呢|的)?[。！!？?，,\s]*',text):
@@ -249,13 +257,18 @@ def frequency_answer(text,options,question,topic_question=None):
             '一半以上的日子','一半以上的天数','一半以上日子','一半以上','超过半数的日子','超过半数',
             '最近两周','最近十四天','这两周','近两周','这种感觉','这种感受','这种情况','这类情况','那种感觉','我感觉','我觉得',
             '这倒是没有','那倒是没有','从来没有','完全没有','没有这种情况','一点也没有','一点都没有',
-            '几乎总是','几乎每天','超过一半的天数','有几天','几乎每次','有时候','时不时','常常','经常','有时','偶尔','较少','很少','从不','从未',
-            '出现','发生','这样','感觉','觉得','大概','大约','吧','呢','呀','啊','的','我','会','有']
+            '几乎总是','几乎每天','超过一半的天数','偶尔有几天','偶尔几天','少数几天','有几天','几天',
+            '几乎每次','有时候','时不时','常常','经常','有时','偶尔','较少','很少','从不','从未',
+            '差不多','差不离','出现','发生','这样','感觉','觉得','大概','大约',
+            '几乎','天天','每天','日子','天数','里','内','都','吧','呢','呀','啊','的','我','会','有']
         for phrase in sorted(phrases,key=len,reverse=True):residue=residue.replace(phrase,'')
         if residue and residue not in (topic_question or question):return None
         return value
+    if options==OPTIONS and re.fullmatch(r'不会(?:呀|的)?[。！!，,\s]*',text):
+        if '会不会' in question and not re.search(r'大多|经常|频繁|大半|一半|每天|老是|总是',question):
+            return 0
     if re.fullmatch(r'(是的|对|没错|确实|确实是|会的呀|会的|会呀|对呀|是呀|会的会的)[。！!，,\s]*',text):
-        if re.search(r'不是|不算|不怎么|不太|并不|并非|很少|不常|少有',question):return None
+        if re.search(r'(?<!是)不是|不算|不怎么|不太|并不|并非|很少|不常|少有',question):return None
         values=[i for i,option in enumerate(options) if option in question]
         if len(values)==1:return values[0]
     return None
@@ -295,52 +308,29 @@ def demo_question_item(text):
     return matches[0] if re.search(direction[matches[0]],question_text) else None
 
 
-def question_item(text,scale):
+def question_item(text,scale,*,preferred_index=None):
     if scale=='mood_interest':return demo_question_item(text)
-    if not re.search(r'两周|十四天|14天',text) or not re.search(r'[？?]|吗|呢|如何|怎么样|有没有|多少|频繁',text):return None
-    question=re.split(r'两周|十四天|14天',text,maxsplit=1)[-1]
-    if scale in CORE_TARGETS:
-        # Warm wording may share a cue (担忧, 烦躁) with another item. Identify
-        # the actual difficulty, rather than letting a shared noun select it.
-        # Check both core scales so a multi-item question never binds one answer.
-        if len(re.findall(r'[？?]',question))>1:return None
-        negative={
-            ('PHQ-9',1):POLARITY_GUARDS['PHQ-9',1],
-            ('PHQ-9',2):r'低落|沮丧|没有盼头|没盼头|不太开心|不开心|心情不好|心情(?:有点|有些|比较)?沉',
-            ('PHQ-9',3):r'难以入睡|睡不着|睡不好|不太好入睡|夜里容易醒|睡眠中断|睡得过多|失眠|难以睡|睡得太多',
-            ('PHQ-9',4):r'疲倦|疲惫|缺乏精力|没精力|累|精力不太够用',
-            ('PHQ-9',5):r'食欲减少|吃得过多|胃口差|胃口不太好|吃不下|吃太多|吃得偏多',
-            ('PHQ-9',6):r'自责|失望|没价值|没有价值',
-            ('PHQ-9',7):POLARITY_GUARDS['PHQ-9',7],
-            ('PHQ-9',8):r'变慢|缓慢|慢一些|静不下心|坐立不安',
-            ('PHQ-9',9):r'伤害|死|不想活',
-            ('GAD-7',1):r'紧张|焦虑|坐立不安',
-            ('GAD-7',2):POLARITY_GUARDS['GAD-7',2],
-            ('GAD-7',3):r'(?:担忧|担心)(?:得)?(?:过多|太多|比较多|较多)',
-            ('GAD-7',4):POLARITY_GUARDS['GAD-7',4],
-            ('GAD-7',5):r'难以安坐|无法安坐|不能安坐|不太容易安坐|不容易安坐',
-            ('GAD-7',6):r'烦恼|急躁|烦躁|心烦',
-            ('GAD-7',7):r'可怕|害怕|(?:不太好|不好|糟糕|坏).{0,8}事情.{0,6}发生',
-        }
-        # “烦躁得难以安坐” describes one restlessness item, not irritability
-        # plus restlessness. Separate clauses asking both still remain ambiguous.
-        irritability=re.sub(r'烦躁(?:得|到|以至于)(?=(?:难以|无法|不能|不太容易|不容易)安坐)','',question)
-        matches=[]
-        for target in CORE_TARGETS:
-            for index in range(1,len(ITEMS[target])+1):
-                probe=irritability if (target,index)==('GAD-7',6) else question
-                if not re.search(negative[target,index],probe):continue
-                if (target,index)==('PHQ-9',8) and not re.search(r'动作|说话',question):continue
-                if (target,index)==('GAD-7',1) and not re.search(r'紧张|焦虑',question) and re.search(r'动作|说话',question):continue
-                if (target,index)==('GAD-7',2) and not re.search(r'担忧|担心',question):continue
-                matches.append((target,index))
-        return matches[0][1] if len(matches)==1 and matches[0][0]==scale else None
-    # Keep the existing custom-indicator matching independent of core wording.
+    if not re.search(r'两周|十四天|14天',text) or not re.search(r'[？?]|吗|呢|如何|怎么样|有没有|多少|频繁|好不好|会不会|是不是',text):return None
     question=re.split(r'两周|十四天|14天',text)[-1]
     exact=[i+1 for i,topic in enumerate(ITEMS[scale]) if topic in question]
+    if scale in CORE_TARGETS and not exact:
+        question=re.split(r'比如|譬如|例如',question,maxsplit=1)[0]
+    if scale=='PHQ-9' and re.search(r'食欲(?:很好|不错)|胃口(?:很好|不错)|吃得(?:很好|很香)',question):
+        if not re.search(r'食欲(?:差|不好|下降|减少)|吃不下|吃太多|吃很多|没胃口',question):
+            return None
     matched=exact or [i+1 for i,cues in enumerate(TOPIC_CUES[scale]) if any(c in question for c in cues)]
-    if len(matched)!=1:return None
-    return matched[0]
+    if len(matched)!=1 and preferred_index not in matched:return None
+    index=preferred_index if preferred_index in matched else matched[0]
+    guard=POLARITY_GUARDS.get((scale,index))
+    if guard and not re.search(guard,question):return None
+    negative={
+        ('PHQ-9',2):r'低落|沮丧|没有盼头|没盼头|不开心|心情不好',('PHQ-9',3):r'难以入睡|睡不着|睡不好|睡眠中断|睡得过多|失眠|难以睡|睡得太多|睡觉(?:的情况|怎么样|好不好)|睡得(?:不好|不踏实|过多)',
+        ('PHQ-9',4):r'疲倦|疲惫|缺乏精力|没.{0,3}精力|没力气|提不起劲|乏力|很累',('PHQ-9',5):r'食欲|吃得过多|吃很多|吃太多|吃不下|胃口差|没胃口',
+        ('PHQ-9',6):r'自责|失望|没价值|没有价值|责怪自己|否定自己|觉得自己.{0,12}(?:不好|很差|没用)',('PHQ-9',8):r'变慢|缓慢|坐立不安',('PHQ-9',9):r'伤害|死|不想活',
+        ('GAD-7',1):r'紧张|焦虑|坐立不安',('GAD-7',2):r'停止|控制|停不下',('GAD-7',3):r'担忧|担心',
+        ('GAD-7',5):r'烦躁|难以安坐|坐立',('GAD-7',6):r'烦恼|急躁|烦躁',('GAD-7',7):r'可怕|害怕|担心'}
+    if (scale,index) in negative and not re.search(negative[(scale,index)],question):return None
+    return index
 
 class ScreeningResult(Base):
     __tablename__='robot_voice_screening_results'
@@ -354,6 +344,20 @@ class CollectionTrace(Base):
     session_id=Column(Integer,ForeignKey('robot_record_sessions.id',ondelete='CASCADE'),primary_key=True)
     owner=Column(Integer,ForeignKey('users.id'),nullable=False,index=True)
     payload=Column(JSON,nullable=False)
+
+def user_asks_question_or_help(text: str) -> bool:
+    """A conversational detour, not permission to answer/score for the user."""
+    if not isinstance(text,str) or not text.strip():return False
+    if re.search(r'还有.{0,8}想问|有什么想问|还想问|你(?:可以|来|继续|多|再).{0,4}问|我愿意.{0,5}(?:回答|继续聊)',text):return False
+    if re.search(r'怎么选|怎么回答|选哪一个|选哪个|(?:哪些|什么|几个|几种).{0,4}选项|选项.{0,5}(?:什么|哪些)|你说的是.{0,6}(?:两周|十四天|14天)|(?:两周|十四天|14天).{0,5}(?:吗|是多久)|(?:完全没有|有几天|超过一半|几乎每天).{0,6}(?:什么意思|怎么选|算什么)|(?:频率|回顾范围).{0,6}(?:什么|怎么|多久)',text):return False
+    question=bool(re.search(r'[？?]|(?:吗|呢)[。！!？?]*$',text))
+    if (not question and re.search(r'不知道该怎么',text)
+            and not re.search(r'教教我|帮我想想|有什么(?:解决)?(?:办法|方法|建议|技巧)|怎么办|能不能|可不可以',text)):
+        return False
+    if re.search(r'有什么(?:解决)?(?:办法|方法|建议|技巧)|怎么办|怎么(?:调节|缓解|改善|入睡|应对|放松)|该怎么做|如何(?:缓解|改善|解决)|教教我|帮我想想|能不能|可不可以|为什么',text):return True
+    if frequency_answer(text,OPTIONS,'') is not None or frequency_answer(text,CUSTOM_OPTIONS,'') is not None:return False
+    return question or bool(re.search(r'聊聊别的|换个话题|说点别的',text))
+
 
 class Screening:
     def __init__(self, enabled=False, notice_version=''):
@@ -374,8 +378,6 @@ class Screening:
         self.question_key = None
         self.question_context = None
         self.user_invited_questions = False
-        self.context_invitation_needed = False
-        self.context_invitation_turn = None
         self.question_followup = None
         self.window_context = None
         self.preferred_item = None
@@ -391,6 +393,7 @@ class Screening:
         self.safety_question_turn=None
         self.current_call_answered=False
         self.latest_user_text=''
+        self.defer_collection_turns=0
         self.background=''
         self.observations=[]
         self.candidate_context=None
@@ -406,6 +409,7 @@ class Screening:
         self.review_status='not_started'
         self.review_completed=False
         self.post_review_turns=0
+        self.sega_comfort_turns=0
 
     @property
     def streamlined(self):return self.demo_mode or self.direct_collection
@@ -420,14 +424,15 @@ class Screening:
 
     def supplemental_question(self, reply, round_number):
         """Supply one question after a finished reply missed a needed follow-up."""
-        if not self.normal_live or self.end_after_response or HOLD_CORE_FOLLOWUP.search(self.latest_user_text):
+        if (self.defer_collection_turns>0 or user_asks_question_or_help(self.latest_user_text)
+                or not self.normal_live or self.end_after_response or HOLD_CORE_FOLLOWUP.search(self.latest_user_text)):
             return None
         if self.stage not in ('checking_in','waiting_context','collecting'):
             return None
-        if self.context_invitation_needed and not self.needs_current_safety_check and self.stage in ('collecting','waiting_context'):
-            return None
         if self.needs_current_safety_check:
             return SAFETY_CHECK_QUESTION if not self.safety_check_asked else None
+        if not self.demo_mode:
+            return None
         if (not self.triggered or (self.current_call_answered and not self.user_invited_questions)
                 or round_number < CORE_QUESTION_DUE_ROUND - 1):
             return None
@@ -438,8 +443,11 @@ class Screening:
             self.version+=1
         if round_number < CORE_QUESTION_DUE_ROUND:
             return None
-        if self.question_context and self.question_context.turn_id == reply.turn_id and re.search(
-                r'几天|多少天|超过一半|几乎每天', (self.question_followup or self.question_context).text):
+        question=self.question_followup or self.question_context
+        if question and _only_reassurance(reply.text):
+            return None
+        if question and question.turn_id == reply.turn_id and re.search(
+                r'几天|多少天|完全没有|有几天|超过一半|几乎每天',question.text):
             return None
         return CORE_OPENERS[item[:2]]
 
@@ -470,7 +478,6 @@ class Screening:
         self.background=background_instructions(context)
         if self.enabled and context['danger_history']:
             self.stage='checking_in'
-            self.target_scales=['PHQ-9']
             self.signals=context.get('danger_message_ids',[])
 
     def accept_candidate(self,candidate,item):
@@ -524,7 +531,6 @@ class Screening:
             evidence=result['evidence']
             ids=[entry['message_id'] for entry in evidence]
             if not self.triggered:
-                self.context_invitation_needed = True
                 self.concern(ids,result['detector_version'],result['target_scales'])
             else:
                 self.signals=list(dict.fromkeys([*self.signals,*ids]))
@@ -682,6 +688,8 @@ class Screening:
             return False
         requested = bool(re.fullmatch(r'(?:(?:我)?(?:现在)?(?:想|愿意|希望)(?:做|开始|继续|恢复)|请(?:你)?(?:给我|帮我)(?:做)?)'
             r'(?:一下|一次|个|一份)?(?:(?:心理|近况|情绪)(?:辅助)?(?:自评|筛查|评估|量表)|量表|心理问卷)[吧呀。！!]*', text))
+        if not self.demo_mode and not requested:
+            return False
         if self.stage not in ('companionship', 'waiting_context') and not (
                 requested and self.stage in ('declined', 'paused')):
             return False
@@ -698,7 +706,6 @@ class Screening:
             current = self.current()
             scale, index = current[:2] if current else ('PHQ-9', 2)
         if not self.triggered:
-            self.context_invitation_needed = self.normal_live and not requested and not self_report
             self.concern([entry.message_id], 'current-core-followup-v1', [scale])
         elif scale not in self.target_scales:
             self.target_scales.append(scale)
@@ -759,8 +766,10 @@ class Screening:
 
     def observe(self, entry):
         if self.enabled and entry.role == 'assistant' and entry.final:
-            if self.context_invitation_needed and re.search(r'发生了什么|发生什么|遇到什么|遇到了什么|让你.{0,8}(难过|伤心|低落|担心)|愿意.{0,8}(说说|分享)|想.{0,6}说说',entry.text):
-                self.context_invitation_turn = entry.message_id
+            if self.defer_collection_turns>0:
+                self.defer_collection_turns-=1
+                self.collection_feedback=None
+                self.version+=1
             if (self.normal_live and self.needs_current_safety_check
                     and entry.text.replace(' ','') == SAFETY_CHECK_QUESTION):
                 self.safety_question_turn=entry.turn_id
@@ -785,6 +794,8 @@ class Screening:
             if ((self.stage=='complete' or self.review_completed) and re.search(r'还有.{0,12}[想要需要].{0,6}[聊说]|有什么.{0,12}(想聊|想说|要聊)|如果.{0,8}没有.{0,8}(到这里|先这样)', entry.text)):
                 self.closing_question_asked=True
             item=self.current() if self.stage=='collecting' or (self.streamlined and self.triggered and self.stage=='waiting_context') else None
+            if self.stage=='collecting' and self.question_key and self.question_context and _only_reassurance(entry.text):
+                return
             if item:
                 scale,index,_=item
                 if self.streamlined:
@@ -795,12 +806,14 @@ class Screening:
                         if re.search(r'两周|十四天|14天',entry.text):self.window_context=entry
                         scoped=entry.text if re.search(r'两周|十四天|14天',entry.text) else ('最近两周，'+entry.text if self.window_context else entry.text)
                     if self.core_only:
-                        matches=[(target,question_item(scoped,target)) for target in self.target_scales]
+                        matches=[(target,question_item(scoped,target,preferred_index=index if target==scale else None))
+                                 for target in self.target_scales]
                         matches=[(target,number) for target,number in matches if number]
-                        if len(matches)==1:scale,asked=matches[0]
+                        if (scale,index) in matches:asked=index
+                        elif len(matches)==1:scale,asked=matches[0]
                         else:asked=None
                     else:
-                        asked=question_item(scoped,scale)
+                        asked=question_item(scoped,scale,preferred_index=index)
                     if asked:
                         self.question_key=f'{scale}:{asked}' if f'{scale}:{asked}' not in self.answers else None
                         self.question_context=entry if self.question_key else None
@@ -811,6 +824,9 @@ class Screening:
                     elif (self.question_key and self.question_context and re.search(r'这种|这类|那种|这个感受|这种感受|频率|属于|程度',entry.text)
                           and re.search(r'出现|频率|多久|哪种|属于|有时|偶尔|经常|从不|较少',entry.text)
                           and re.search(r'[？?]|吗|呢',entry.text)):
+                        self.question_followup=entry
+                    elif (self.core_only and self.question_key and self.question_context
+                          and re.search(r'完全没有|有几天|超过一半|几乎每天',entry.text)):
                         self.question_followup=entry
                     elif (self.core_only and self.question_key and self.question_context
                           and re.search(r'(?:几|多少)天',entry.text)
@@ -826,8 +842,8 @@ class Screening:
                         self.question_followup=entry
                     else:
                         self.question_key,self.question_context,self.question_followup=None,None,None
-                        if self.core_only and self.stage=='collecting' and not self.pending and not self.end_after_response:
-                            feedback = '刚才接住了用户的感受。若用户愿意继续，先真诚感谢这份分享，再顺着经历温和了解当前方向的近两周频率。'
+                        if self.demo_mode and self.core_only and self.stage=='collecting' and not self.pending and not self.end_after_response:
+                            feedback = '刚才先回应了感受。用户愿意继续聊时，下一次回应请接上当前条目的两周频率问题。'
                             if getattr(self,'collection_feedback',None)!=feedback:
                                 self.collection_feedback=feedback
                                 self.version+=1
@@ -852,11 +868,6 @@ class Screening:
         self.seen.add(entry.message_id)
         text = entry.text.strip()
         self.latest_user_text=text
-        if (self.context_invitation_needed and self.context_invitation_turn is not None
-                and entry.message_id != self.context_invitation_turn
-                and not HOLD_CORE_FOLLOWUP.search(text)):
-            self.context_invitation_needed=False
-            self.version+=1
         safety_reply=self.read_safety_reply(entry)
         self_report = core_self_report(text) if self.core_only and (
             not self.needs_current_safety_check or self.stage=='collecting') else None
@@ -865,17 +876,17 @@ class Screening:
         self.end_after_response=False
         if self.review_completed or (self.review_mode=='live' and self.stage in ('companionship','waiting_context','complete')):
             self.user_turn_waiting_for_reply=True
-        if safety_reply=='danger' or safety(text)['safety_signal']=='explicit_danger_expression':
+        if safety_reply=='danger' or is_explicit_crisis_text(text):
             if self.stage=='complete':
                 self.answers,self.target_scales,self.signals={},[],[]
                 self.episode_id,self.window_end=None,None
+            active_scale_task=self.triggered
             self.stage, self.pending = 'urgent', None
-            self.question_key,self.question_context,self.question_followup=None,None,None
-            self.confirmation_asked=False
-            self.collection_feedback=None
+            self.defer_collection_turns=0
             self.history_danger_unresolved=True
             self.current_safety_discussed=False
-            self.target_scales=list(dict.fromkeys([*self.target_scales,'PHQ-9']))
+            if active_scale_task:
+                self.target_scales=list(dict.fromkeys([*self.target_scales,'PHQ-9']))
             self.signals=list(dict.fromkeys([*self.signals,entry.message_id]))
         elif ((self.stage=='complete' or self.review_completed) and self.closing_question_asked
               and re.fullmatch(r'(没有(啦|了)?|没了|暂时(没有|没了|没什么)|没什么(了)?|不用(了)?|不想聊(了)?|先这样|就这些|算了|好了)(谢谢|谢了|吧|啦)?[。！!，,？? ]*', text)):
@@ -883,6 +894,17 @@ class Screening:
             self.closing_question_asked=False
         elif (self.stage=='collecting' and re.fullmatch(r'(好的[，,]?)?那?(我们)?(就|先)?(结束对话|聊到这里|不聊了|下次再聊)(吧|了)?[。！!，, ]*',text)):
             self.end_after_response=True
+        elif (self.stage in ('collecting','waiting_context')
+              and not declines_collection(text,question_pending=bool(self.question_key))
+              and not pause_requested(text)
+              and not self_report
+              and frequency_answer(text,OPTIONS_BY_SCALE[self.current()[0]] if self.current() else OPTIONS,'') is None
+              and user_asks_question_or_help(text)):
+            self.defer_collection_turns=1
+            self.collection_feedback=None;self.pending=None;self.confirmation_asked=False
+            self.question_key=None;self.question_context=None;self.question_followup=None
+            self.confirmation_context_id=None;self.candidate_context=None
+            self.version+=1
         elif self.open_core_followup(entry, text, self_report):
             if self_report and f'{self_report[0]}:{self_report[1]}' not in self.answers:
                 self.save_explicit_answer(*self_report, entry, standalone=True)
@@ -896,7 +918,6 @@ class Screening:
                 pass
             elif (self.triggered and not self.needs_current_safety_check and self.stage in ('waiting_context','collecting')
                   and re.search(r'还有.{0,8}想问|有什么想问|还想问|你(可以|来|继续|多|再).{0,4}问|我愿意.{0,5}(回答|继续聊)',text)):
-                self.context_invitation_needed=False
                 self.user_invited_questions=True;self.start_collection();self.version+=1
             elif (self.review_mode=='live' and self.stage in ('waiting_context','companionship') and self.context_checkin_asked
                   and accepts_review_transition(text)):
@@ -914,7 +935,7 @@ class Screening:
                 if re.search(r'继续聊|接着聊', text):
                     self.stage = 'waiting_context'
             elif self.stage == 'collecting':
-                if re.search(r'先停|休息一下|不舒服|有点难受|崩溃|很痛苦|撑不住|喘不过气|恐慌', text):
+                if pause_requested(text):
                     self.action('pause')
                 else:
                     self.follow_core_topic(entry)
@@ -947,10 +968,19 @@ class Screening:
                         matches = [i for i, option in enumerate(OPTIONS_BY_SCALE[self.current()[0]]) if option == canonical]
                         if len(matches) == 1 and (not self.streamlined or self.question_key==f'{self.current()[0]}:{self.current()[1]}'):
                             self.pending = (matches[0], entry.message_id)
-        if (self.streamlined and self.stage=='collecting' and len(self.answers)==before[1]
-                and not self.end_after_response and self.pending is None):
-            self.collection_feedback=('谢谢用户愿意分享，刚才的频率还需要一点了解，请温和补问一次，给用户慢慢回想或暂停的空间。'
-                if self.question_key else '先回应用户刚才的经历，感谢愿意分享，再自然过渡到后台指定、尚未了解的方向；以真实确认的回答保留进度。')
+        if (self.core_only and not self.demo_mode and self.triggered and self.trigger_origin=='sega_model'
+                and self.stage=='waiting_context' and not self.needs_current_safety_check
+                and not self.end_after_response):
+            self.sega_comfort_turns += 1
+            if (self.sega_comfort_turns >= 2 and self.defer_collection_turns == 0
+                    and not pause_requested(text)
+                    and not re.search(r'让我先说完|还想继续(?:说|倾诉)|先听我说',text)):
+                self.start_collection()
+                self.follow_core_topic(entry)
+        if (self.demo_mode and self.streamlined and self.stage=='collecting' and len(self.answers)==before[1]
+                and not self.end_after_response and self.pending is None and not self.defer_collection_turns):
+            self.collection_feedback=('刚才的回答还不能确定该条目频率，请温和补问一次，不要反复要求确认。'
+                if self.question_key else '刚才的问题没有对应仍缺的方向。下一次请纠正话题，只询问后台指定的下一项，不能自行认为已经采齐。')
             self.version+=1
         if (self.review_mode=='live' and self.stage in ('companionship','waiting_context') and not self.context_checkin_asked
                 and self.user_turn_waiting_for_reply
@@ -971,7 +1001,6 @@ class Screening:
                                score_kind='project_dialogue_indicator' if scale in SCALE_DIRECTIONS else 'conversation_assisted',
                                answered=sum(v is not None for v in values), required=len(values),
                                max_score=len(values)*(len(OPTIONS_BY_SCALE[scale])-1),
-                               partial_score=sum(v['value'] for v in values if v is not None) if any(v is not None for v in values) else None,
                                total=sum(v['value'] for v in values) if complete else None,
                                status='complete_unverified' if complete else 'incomplete', items=values))
         return dict(type='screening.status', stage=self.stage, version=self.version, review_status=self.review_status, review_mode=self.review_mode, scales=scales,
@@ -987,16 +1016,11 @@ class Screening:
                     episode_id=self.episode_id,window_end=self.window_end,transport_diagnostics=self.transport_diagnostics)
 
     def public_status(self):
-        scales=self.view()['scales']
         value=dict(type='screening.status',stage=self.stage,version=self.version,
                     review_mode=self.review_mode,
                     triggered=self.triggered,detector_status=self.detector_status,
                     review_status=self.review_status,
-                    formal_assessment=False,collection_progress=dict(answered=sum(s['answered'] for s in scales),required=sum(s['required'] for s in scales)),
-                    scores=[dict(scale=s['scale'],display_name=s['display_name'],answered=s['answered'],required=s['required'],
-                                 partial_score=s['partial_score'],total=s['total'],max_score=s['max_score'],
-                                 items=[dict(item=i+1,topic=ITEMS[s['scale']][i],points=answer['value'])
-                                        for i,answer in enumerate(s['items']) if answer is not None]) for s in scales])
+                    formal_assessment=False,collection_progress=dict(answered=sum(s['answered'] for s in self.view()['scales']),required=sum(s['required'] for s in self.view()['scales'])))
         if self.demo_mode:
             scale=next((s for s in self.view()['scales'] if s['scale']=='mood_interest'),None)
             value.update(demo_mode=True,trigger_origin=self.trigger_origin,
@@ -1004,44 +1028,35 @@ class Screening:
         return value
 
     def instructions(self):
+        if self.stage == 'urgent':
+            return ('你是温和的中文陪伴助手。此刻专注用户的安全，不追问量表，不诊断。'
+                    '立即停止信息采集，优先关怀与安全支持，温和了解当前是否有立即伤害自己的可能，'
+                    '鼓励及时获得身边可信任的人及专业支持，不保证安全、不编造热线号码。'
+                    '面对自伤或自杀表达，先接住用户的痛苦，感谢对方愿意说出来，不用“无法回答”或“换个话题”拒答。'
+                    '紧迫时请身边的人陪同寻求当地紧急医疗帮助。')
         base = ('你是温和的中文陪伴助手，先倾听回应感受。不诊断，不宣称情绪已稳定，不宣布分数。'
                 '产品在购买须知中说明信息整理和后台辅助评分用途；无需再次征求量表同意、要求用户准备好、报量表名或念题号。'
                 '不得否认或虚假解释信息整理用途，用户询问时如实说明。用户随时可以停止。'
                 '每次至多一个具体问题，先回应再提问，避免机械串题；用户请你主导时要主动提出与经历相关的问题，不只安慰或让用户自己找话题。'
                 '平台会保存采集任务和已确认条目并带入后续通话。不要编造“会话隔离所以没保存或看不到旧进度”的解释；只能如实说明当前提供的任务摘要，实际保存以平台显示为准。'
                 '不提供未经核实的热线号码，不从模型记忆编造联系方式。')+self.background+getattr(self,'care_background','')
-        base+=('用户分享开心、满足、放松、期待等积极状态时，回应具体经历，邀请自由分享，例如“愿意和我分享发生了什么吗？”'
-               '不把积极状态变成量表，不追问开心了几天或让用户评价积极程度，不为了完成任务打断分享；也不据此替用户填零分。'
-               '普通难过、低落或焦虑且没有危险表达时，仍按后台任务温和引导当前条目，不套用危机等待流程。')
-        if self.stage == 'urgent':
-            return base + ('此刻优先级高于所有量表、采集进度和自动追问：立即停止信息采集。'
-                '第一句先接住痛苦和表达陪伴，例如“听到你这么难受，我很在意你此刻的安全。谢谢你愿意告诉我，我在听。”'
-                '先倾听、认可感受，不说教、不责备、不要求想开点，不用空泛保证或让用户内疚。'
-                '不要马上问量表、过去两周或出现几天。必要的即时安全确认不是量表：先安抚，再简短直接了解是否正要伤害自己或已经采取行动，一次一个问题。'
-                '若有迫近危险或已受伤，不等待心情平静，及时鼓励联系当地急救并请身边可信任的人陪伴，远离可能用于伤害自己的物品；不编造电话号码。'
-                '继续陪伴并帮助连接现实支持，不以一次“好点了”、积极语气或暂时沉默推断安全。'
-                '只有后续安全情况得到明确了解、即时危险缓解且用户愿意继续，才考虑量表；后台仍为urgent时不得恢复采集或试探量表题。')
         if self.window_end:base+=f'本次回顾范围固定为截至{self.window_end}的前两周，跨会话保持同一回顾范围，不混用不同时段。'
         if self.normal_live and self.current_safety_discussed:
             base+='本次已直接了解过用户此刻是否仍有相关念头，请回应当前对话，不用重复询问过去的情况。后续有新的危险表达仍须优先安全关怀。'
         if not self.enabled:
             return base+'当前会话未启用后台信息采集，只自然陪伴；用户问及功能时如实说明当前未启用，不说系统永远不会主动了解。'
-        if self.context_invitation_needed and not self.needs_current_safety_check and self.stage in ('collecting','waiting_context'):
-            return base+('用户刚表达普通消极感受，先了解发生了什么，不立即引导量表。'
-                '先贴合原话表达关心，再温和邀请“愿意说说发生了什么，让你有点难过吗？”；焦虑时围绕让其担心的事来问。'
-                '这一轮只邀请分享原因或经历，不问最近两周、天数或任何量表题。'
-                '等用户分享后先回应具体经历，再在合适时自然衔接当前相关条目；仍想倾诉就继续听，不催促答题。')
-        base+=('识别到用户本人当前的消极情绪并收到后台采集任务时，要主动引导，不能只安慰后换话题或等待用户主动要求量表。'
-               '已先了解用户经历、回应具体原因后，衔接时可说“谢谢你告诉我。我们可以一起梳理最近两周的感受，帮助更好地了解你需要什么支持；不想回答时随时告诉我。”'
-               '随后自然问当前条目，一次一问，用支持性语言鼓励真实表达，不诱导乐观答案。'
-               '消极情绪只是进一步了解的线索，不代表抑郁或焦虑诊断，也不能直接给量表题目赋分。'
-               '用户拒绝、暂停或仍想倾诉时尊重其节奏；明确危险表达始终优先安全关怀。')
+        if self.stage in ('collecting','waiting_context') and self.defer_collection_turns>0:
+            return base+('用户正在主动提问、求助或切换话题，本轮优先回应用户。真诚、实用地解答问题，'
+                '或提供温和可行的日常调节建议；不要说“先别找办法”。本轮不要追问任何量表或频率问题。'
+                '不诊断、不提供处方或承诺疗效；需要时鼓励寻求专业支持。已确认答案和任务进度保持保存，后续合适时机再自然衔接。')
         if self.demo_mode:
             base+=('当前为隔离的快速采集演示，只演示3项自定义对话指标，不能称为PHQ-9/GAD-7或正式量表。'
                 '只有后台已安排采集任务并进入collecting阶段后才询问指定条目，未安排时不要一开场就问频率。每一段先明确最近两周的范围，后续承接同一范围，不必逐句机械重复，'
                 '用户明确回答频率后简短回应并等待后台切换下一项，不再逐项要求回答“对”。只有含糊或无法确定频率时才补问；不宣布或猜测分数。'
                 '严格按后台当前话题逐项交流，不自行改成睡眠、食欲等其他问题。频率可为从不、较少、有时、经常、几乎总是。仍尊重拒绝，危险表达优先安全支持。')
-        if self.triggered and self.answers:
+        if self.end_after_response:
+            return base+'用户已明确表示暂时没有其他想聊的内容。简短温暖告别，不再提问，不总结分数或诊断。'
+        if self.triggered and self.answers and self.stage not in ('urgent','declined','paused','complete'):
             completed=[ITEMS[scale][int(index)-1] for key in self.answers for scale,index in [key.split(':')]]
             remaining=[topic for scale in self.target_scales for i,topic in enumerate(ITEMS[scale],1) if f'{scale}:{i}' not in self.answers]
             base+=('后台已保存的方向：'+'、'.join(completed)+'。这些方向已完成，不重复询问它们的频率，也不重新确认。'
@@ -1051,14 +1066,40 @@ class Screening:
             if self.streamlined and getattr(self,'last_repeated_topic',None):
                 base+='刚才重复询问了已保存的“'+self.last_repeated_topic+'”。请立即纠正后续话题，不能再问这一方向或把其回答当成其他条目。'
         if self.streamlined:base+='已明确时间范围和频率的回答由后台记录，不重复索要确认；只有含糊回答才温和澄清。只使用当前条目对应的频率选项，不混用不同量表的选项。'
-        if self.streamlined:base+=('理解口语回答，不要求逐字复述选项。比如“偶尔会”“基本天天”属于频率表达。'
-            '“有一点点”“有点”“还好”“挺严重”只说明程度，不能直接换算天数或分数；先接住感受，再自然问“你说有一点点，我听到了。那最近两周，大概有多少天会这样呢？”'
-            '“经常”“有时候”若无法确定天数范围，也温和问大概有几天；一次只澄清当前题，不连续朗读四个选项，不把用户推向某个答案。')
-        if self.end_after_response:
-            return base+'用户已明确表示暂时没有其他想聊的内容。简短温暖告别，不再提问，不总结分数或诊断。'
-        base += ('用户问“什么情况下会主动了解、是否会发起问卷”时，说明：会结合前面的具体交流，'
-                 '在需要进一步了解且适合继续聊时自然问问近况，不需要用户主动要求或说特定口令，也不会据此诊断。'
-                 '不要回答“我不会主动发起”“只有你主动提出才会涉及”；不把关于功能的假设问题当成用户症状。')
+        if not self.demo_mode and self.stage=='companionship' and not self.triggered:
+            return base+('本次只陪伴用户自然聊天。100%专注倾听、共情和情绪安抚，顺着用户具体烦恼交流，'
+                '可以回应此刻生活中的事；绝不主动发起PHQ-9、GAD-7，或询问“最近两周有多少天”之类量表频率。'
+                '只有用户本人明确请求做量表时，才按后台状态自然回应。')
+        if not self.demo_mode and self.stage=='waiting_context' and self.triggered:
+            return base+('账号已有通话后SEGA模型留下的待采集任务。情绪安慰始终优先，先听用户当前的烦恼并真诚回应。'
+                '用户仍在倾诉、求助或明显难过时不要切入量表。待后台判断合适并进入采集阶段，'
+                '再自然了解一个未答方向；此阶段不主动问“最近两周有多少天”，也不机械念出选项。')
+        if not self.demo_mode and self.stage=='collecting':
+            if getattr(self,'collection_feedback',None):base+=self.collection_feedback
+            if self.user_invited_questions:base+='用户已明确邀请你继续提问。请在本轮依次了解多个未完成方向，不把邀请转回让用户自己找话题；仍须回应感受、一次一个问题并尊重停止。'
+            item=self.current()
+            if self.pending and item:
+                scale,_,topic=item
+                option=OPTIONS_BY_SCALE[scale][self.pending[0]]
+                if scale=='coping_resources':
+                    return base+SUPPORTIVE_QUESTION_STYLE+(f'温和复述供用户纠正：谢谢你告诉我。最近两周，你提到“{topic}”这样的应对或支持资源时，频率大约是“{option}”，我理解得对吗？'
+                        '不推断用户缺乏韧性，不把资源存在与否当成诊断；不换话题、不要求报具体天数。')
+                return base+SUPPORTIVE_QUESTION_STYLE+(f'温和复述供用户纠正：谢谢你告诉我。最近两周，“{topic}”出现的情况是“{option}”，我这样理解对吗？'
+                    '保留用户描述的含义，不引导选择；不换话题、不要求报具体天数。')
+            topic=item[2] if item else '近况'
+            return base+SUPPORTIVE_QUESTION_STYLE+(
+                f'后台已根据对话线索安排辅助了解，当前任务未答方向是“{topic}”。情绪安慰始终第一优先，量表仅作次要辅助。每次回复先真诚接住用户的感受，'
+                '用户正倾诉新困扰、求助、明显难过或不愿继续时，就只陪伴或答疑，本轮不问量表。'
+                '对话节奏自然、用户愿意继续时，才温和口语穿插至多一个未答方向的近两周频率了解。'
+                '把“最近两周”和“大概有多少天或频繁程度”自然融在同一句话里，例如“最近这两周里，大概有几天会觉得心情低落、提不起劲呀？”不要只问“会不会”。'
+                '如果用户只说“会”“有时”“断断续续”等无法确定具体天数范围的话，先共情回应，再温和问一句大概有几天，等明确后再继续下一个方向。'
+                '不要连珠炮追问，也不要机械念出四个选项，除非用户主动询问怎么选。'
+                '已确认答案依照后台进度延续，不猜测或代填。'
+                + ('当前了解应对与支持资源，保留资源存在的正向含义，不倒置计分。' if item and item[0]=='coping_resources' else '')
+                + (f'安全相关问题保持清楚直接。必要时请沿用这一安全题原文：“{CORE_OPENERS[("PHQ-9",9)]}”'
+                   if item and item[:2]==('PHQ-9',9) else ''))
+        base += ('用户询问量表安排时如实说明：本次以陪伴为主，后续是否安排量表由本次通话结束后的SEGA模型结果决定；'
+                 '用户本人也可以明确请求量表。不要把功能询问当作症状自述。')
         if self.stage=='checking_in':
             if self.normal_live:
                 status=('平台刚问过此刻是否有伤害自己的念头，紧接着的简短是或否回答是对此问题的回应。'
@@ -1084,6 +1125,7 @@ class Screening:
             return base+'当前先自然了解近况，可围绕用户提到的具体困扰温和问一个问题，留意持续时间和生活影响；后台未安排前不执行固定条目采集，不否认后续会主动了解。'
         if self.stage in ('paused','declined'):
             return base+'尊重暂停或停止信息采集，不继续相关追问。温和回应“我们可以先歇一歇，按你的节奏来”，不催促完成，也不评价完成多少。'
+        if self.stage=='collecting':base+='遇到用户主动提问或求助时优先回应用户，不要强行追问量表。'
         if self.stage=='complete':
             if self.end_after_response:
                 return base+'用户已表示暂时没有其他想聊的内容。简短温暖告别，不再提问，也不总结分数或诊断。'
@@ -1097,26 +1139,21 @@ class Screening:
         if scale=='coping_resources':
             conversational_style+='当前了解应对与支持资源的出现频率，保留资源存在的正向含义，不改问缺乏资源的频率，不倒置计分。'
         if (scale,index) in POLARITY_GUARDS:
-            conversational_style+='先肯定用户愿意分享，再用日常措辞了解该方向遇到困难时的频率；积极经历也认真倾听，与困难的频率分别记录，保持题意和计分方向一致。'
+            conversational_style+='保留问题的负向含义，问清困难或缺少的情况，不把有兴趣、能放松等正向经历误记为症状。'
         if self.pending:
             option=OPTIONS_BY_SCALE[scale][self.pending[0]]
             if scale=='coping_resources':
-                return base + conversational_style + (f'温和复述并邀请纠正：谢谢你愿意告诉我。最近两周，你提到“{topic}”这样的应对或支持资源，频率大约是“{option}”，我理解得对吗？'
-                               '让用户按真实感受补充，保留资源存在的正向含义；围绕这次分享继续，频率已明确时无需额外追问天数。')
-            confirmation_topic=topic
-            if (scale,index) in CORE_OPENERS:
-                confirmation_topic=CORE_OPENERS[scale,index].split('。')[-1]
-                confirmation_topic=re.sub(r'^最近两周里，|大概有几天|呢[？?]$','',confirmation_topic)
-            return base + conversational_style + (f'温和复述并邀请纠正：谢谢你愿意和我分享。最近两周，“{confirmation_topic}”这样的情况大约是“{option}”，我这样理解对吗？'
-                           '贴近用户原话，留出补充和纠正的空间，不暗示答案、不引导选择；围绕当前经历继续，频率已明确时无需额外追问天数。')
+                return base + conversational_style + (f'温和复述供用户纠正：谢谢你告诉我。最近两周，你提到“{topic}”这样的应对或支持资源时，频率大约是“{option}”，我理解得对吗？'
+                               '不推断用户缺乏韧性，不把资源存在与否当成诊断；不换话题、不要求报具体天数。')
+            return base + conversational_style + (f'温和复述供用户纠正：谢谢你告诉我。最近两周，“{topic}”出现的情况是“{option}”，我这样理解对吗？'
+                           '保留用户描述的含义，不引导选择；不换话题、不要求报具体天数。')
         options=OPTIONS_BY_SCALE[scale]
         if self.core_only:
             conversational_style+='把近两周和大约多少天问在同一个问题里。只回答“有时”“有点”“经常”时，顺着原话自然问大概有几天，再继续其它话题。'
         opener = CORE_OPENERS.get((scale,index)) if self.core_only else None
         if opener:
-            conversational_style += f'可自然参考这个陪伴式问法：“{opener}”先真诚接住并肯定用户愿意分享的心意，支持语可贴近刚才的经历调整；保持后面的题意、频率方向和两周范围，耐心听用户回答。'
-        focus='当前指定方向' if opener else f'“{topic}”'
-        return base + conversational_style + (f'后台已根据对话线索安排进一步了解。下一次回应先接住用户经历，再自然衔接一个关于最近两周{focus}的生活化小问题，让对方感受到被耐心倾听。'
+            conversational_style += f'可直接采用这个支持性问法：“{opener}”其中已包含一句支持性回应，可按用户原话调整这句回应，不再额外叠加安慰；保留后面的题意和时间范围，等用户回答。'
+        return base + conversational_style + (f'后台已根据对话线索安排进一步了解。下一次回应先接住用户经历，再自然衔接一个关于最近两周“{topic}”的简短问题，不要只说“你继续说”。'
                        f'若自由表达无法整理出频率，才温和澄清，选项为：{"、".join(options)}。'
                        '不引导选择，不猜测答案。已确认一个条目后，先简短回应，再自然衔接后台指定的下一项；不能把一轮通话限制成一个条目，也不要在尚缺信息时反复说随时再来聊。每次只问一个具体小问题，连续了解两三项后留出倾诉或休息空间，用户不愿意、痛苦或想结束时立即停止。')
 
@@ -1129,7 +1166,7 @@ def verify_saved_call_answers(records):
     """Read the complete transcript in sequence and return grounded current-call items."""
     if any(row.role=='user' and row.text_status=='completed' and (
             declines_collection(row.content,question_pending=True)
-            or safety(row.content)['safety_signal']=='explicit_danger_expression') for row in records):
+            or is_explicit_crisis_text(row.content)) for row in records):
         return {}
     controller=Screening(True)
     controller.core_only=controller.direct_collection=controller.verifying_saved_call=True
@@ -1155,7 +1192,7 @@ def has_collected_items(payload):
 def save_result(uid, sid, controller):
     from ..database import SessionLocal
     # Ordinary conversation must not create empty PHQ/GAD records.
-    if not controller.enabled:
+    if not controller.enabled and controller.stage != 'urgent':
         return False
     with SessionLocal() as db:
         view=controller.view()

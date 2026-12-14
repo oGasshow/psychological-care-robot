@@ -68,7 +68,8 @@ def collection_history(db,owner,*,session_ids=None,allowed_record_ids=None,limit
                         from ..voice.screening import frequency_answer,TOPIC_CUES,question_item
                         import re
                         item_valid&=bool(anchor is not None and window is not None and anchor.role=='assistant' and window.text_status=='completed'
-                            and question_item(anchor.content if re.search(r'两周|十四天|14天',anchor.content) else '最近两周，'+anchor.content,scale['scale'])==index+1
+                            and question_item(anchor.content if re.search(r'两周|十四天|14天',anchor.content) else '最近两周，'+anchor.content,
+                                              scale['scale'],preferred_index=index+1)==index+1
                             and frequency_answer(user_refs[0].content,OPTIONS_BY_SCALE[scale['scale']],context.content,anchor.content)==answer['value']
                             and re.search(r'两周|十四天|14天',window.content)
                             and any(cue in anchor.content for cue in TOPIC_CUES[scale['scale']][index]))

@@ -360,3 +360,121 @@ def test_care_N23_retry_schedule_limit_and_single_final_result(actors, monkeypat
         assert db.query(AnalysisResult).filter_by(job_id=jid).count() == 1
         assert db.get(AnalysisJob, jid).input_snapshot is None
     trace.append({"first_retry": retry, "terminal_failure": final, "bounded_attempts": 2})
+
+
+@pytest.mark.parametrize('text,label',[
+    ('我今天心情挺好的','positive'),('我今天心情有点郁闷','negative'),('这几天我都睡不好','negative')])
+def test_worker_classifies_daily_expressions(actors,text,label):
+    a,_=actors
+    _,rid=saved(a,text=text)
+    worker=Worker();assert worker.scan()==1 and worker.step()
+    with SessionLocal() as db:
+        job=db.query(AnalysisJob).filter_by(record_id=rid).one()
+        assert db.query(AnalysisResult).filter_by(job_id=job.id).one().data['emotion_label']==label
+
+
+def test_worker_idle_scan_and_claim_do_not_acquire_write_lock(actors,monkeypatch):
+    from contextlib import contextmanager
+    from app.care import worker as module
+    actual=module.transaction;locks=[]
+    @contextmanager
+    def transaction(write=False):
+        locks.append(write)
+        with actual(write) as db:yield db
+    monkeypatch.setattr(module,'transaction',transaction)
+    w=Worker();assert w.scan()==0 and w.claim() is None
+    assert locks and not any(locks)
+    a,_=actors;_,rid=saved(a)
+    assert w.scan()==1
+    locks.clear();assert w.scan()==0 and locks==[False]
+
+
+def test_worker_transient_database_failure_retries_and_recovers(actors,monkeypatch,caplog):
+    from app.care.worker import run_worker
+    from sqlalchemy.exc import OperationalError
+    a,_=actors;_,rid=saved(a)
+    worker=Worker();original_scan=worker.scan;original_step=worker.step
+    attempts={'scan':0,'step':0};waits=[]
+    class Stop:
+        stopped=False
+        def is_set(self):return self.stopped
+        def wait(self,seconds):
+            waits.append(seconds)
+            if seconds==worker.active.poll_seconds:self.stopped=True
+    def scan():
+        attempts['scan']+=1
+        if attempts['scan']==1:raise OperationalError('private_sql',{},Exception('private_source'))
+        return original_scan()
+    def step():
+        attempts['step']+=1
+        if attempts['step']==1:raise OperationalError('private_sql',{},Exception('private_source'))
+        return original_step()
+    monkeypatch.setattr(worker,'scan',scan);monkeypatch.setattr(worker,'step',step)
+    run_worker(Stop(),worker)
+    assert waits[:2]==[2,4]
+    with SessionLocal() as db:assert db.query(AnalysisJob).filter_by(record_id=rid).one().state=='succeeded'
+    assert 'analysis_worker_retry' in caplog.text and 'private_source' not in caplog.text and 'private_sql' not in caplog.text
+
+
+def test_worker_backoff_caps_and_resets_after_success():
+    from app.care.worker import run_worker
+    from types import SimpleNamespace
+    waits=[]
+    class Stop:
+        stopped=False
+        def is_set(self):return self.stopped
+        def wait(self,seconds):waits.append(seconds)
+    stop=Stop()
+    class Flaky:
+        active=SimpleNamespace(poll_seconds=1)
+        count=0
+        def scan(self):
+            self.count+=1
+            if self.count in (1,2,3,4,5,6,7,9):raise OSError('synthetic outage')
+        def step(self):
+            if self.count==10:stop.stopped=True
+            return True
+    run_worker(stop,Flaky())
+    assert waits==[2,4,8,16,30,30,30,2]
+
+
+def test_worker_does_not_swallow_keyboard_interrupt():
+    from app.care.worker import run_worker
+    from types import SimpleNamespace
+    class WorkerExit:
+        def scan(self):raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):run_worker(SimpleNamespace(is_set=lambda:False),WorkerExit())
+
+
+def test_close_enqueue_failure_does_not_undo_session_close(actors,monkeypatch):
+    a,_=actors;sid,rid=saved(a)
+    def unavailable(*args,**kwargs):raise OSError('synthetic tunnel outage')
+    monkeypatch.setattr(Worker,'scan',unavailable)
+    response=a.request('POST',f'/api/robot-records/sessions/{sid}/close',json={'ended_at':'2026-10-28T00:01:00Z','last_sequence_no':1})
+    assert response.status_code==200 and response.json()['is_complete']
+    with SessionLocal() as db:assert db.get(RecordSession,sid).state=='closed'
+
+
+@pytest.mark.parametrize('kind',['after_call','sega_live'])
+def test_background_voice_pollers_recover_with_bounded_backoff(monkeypatch,kind):
+    import importlib
+    module=importlib.import_module('app.voice.'+kind)
+    waits=[];calls=[]
+    class Stop:
+        stopped=False
+        def is_set(self):return self.stopped
+        def wait(self,seconds):
+            waits.append(seconds)
+            if len(calls)>=4:self.stopped=True
+    def attempt():
+        calls.append(1)
+        if len(calls)<4:raise OSError('synthetic outage')
+        return False
+    if kind=='sega_live':monkeypatch.setattr(module,'step',attempt)
+    else:
+        from types import SimpleNamespace
+        from app.voice import demo_reconciliation
+        monkeypatch.setattr(demo_reconciliation,'scan',lambda:None)
+        monkeypatch.setattr(module,'ReviewWorker',lambda:SimpleNamespace(scan=attempt,step=lambda:False))
+    module.run(Stop())
+    assert waits[:3]==[2,4,8] and len(calls)==4

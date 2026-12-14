@@ -19,6 +19,7 @@ from . import upstream
 from .settings import settings, VoiceName, VOICE_OPTIONS
 from .recording import Recorder, directory as outbox_directory, internal_base, retry
 from .transcripts import Transcripts, Utterance, explicit_end_request, utc_now
+from .crisis_comfort import is_explicit_crisis_text, is_crisis_context, is_provider_refusal, next_comfort_message
 from .screening import Screening, ScreeningResult, save_result, has_collected_items, recall_date
 from .screening_policy import CollectionPolicy, collection_policy, collection_targets,collection_demo_enabled
 from .screening_monitor import ScreeningMonitor
@@ -246,6 +247,8 @@ async def screening_signal(body:ConcernSignal,uid=Depends(owner)):
     known={u.message_id for u in runtime['transcripts'].users.values() if u.final}
     if not set(body.evidence_ids)<=known:raise HTTPException(422,'unknown_user_evidence')
     if not runtime['controller'].enabled:raise HTTPException(409,'guided_collection_not_enabled')
+    if not runtime['controller'].demo_mode and not runtime['controller'].triggered:
+        raise HTTPException(409,'sega_followup_not_scheduled')
     if runtime['controller'].demo_mode and body.target_scales!=['mood_interest']:
         raise HTTPException(422,'collection_demo_target_invalid')
     if runtime['queue'].full():raise HTTPException(429,'screening_signal_queue_full')
@@ -306,6 +309,15 @@ def authenticate_token(token):
     with SessionLocal() as db:
         return owner(HTTPAuthorizationCredentials(scheme='Bearer',credentials=token),db)
 
+
+def resolve_sega_gender(uid, supplied=None):
+    if supplied in ('male','female'):
+        return supplied
+    from ..user_profiles import report_profile
+    with SessionLocal() as db:
+        gender = report_profile(db,uid)['gender']
+    return gender if gender in ('male','female') else 'male'
+
 def origin_allowed(ws):
     origin=ws.headers.get('origin')
     if not origin:return True  # Native/Pi clients still require the same JWT.
@@ -326,12 +338,16 @@ async def live(ws:WebSocket):
     await ws.accept()
     uid=None;reserved=False;recorder=None;state=Transcripts();client_closed=False;controller=Screening()
     session_end_code='normal';review_lease=False;checkpoint=None;sega_audio=None;analyze_on_close=False
+    suppressed_turns=set();held_replies=set();safety_tasks=set()
     async def emit(value):
         nonlocal client_closed
         if client_closed:return
         try:await ws.send_json(value)
         except (WebSocketDisconnect,RuntimeError):client_closed=True
     async def persist(entry):
+        if entry and entry.role=='assistant' and not entry.scripted_text and (
+                entry.turn_id in suppressed_turns or entry.key in held_replies):
+            return
         if recorder and entry and entry.text.strip() and not entry.recorded:
             await asyncio.to_thread(recorder.enqueue,entry)
             if checkpoint:checkpoint.request()
@@ -363,8 +379,9 @@ async def live(ws:WebSocket):
         if auth.speed is not None:cfg=replace(cfg,speed=auth.speed)
         if not cfg.enabled or not cfg.api_key:
             await emit(dict(type='error',code='voice_not_configured',message='语音服务尚未配置。'));return
-        if auth.sega_gender and not controller.demo_mode and sega_live.available() and sega_live.allowed_for(test_data()):
-            sega_audio=sega_live.CallAudio(auth.sega_gender)
+        if not controller.demo_mode and sega_live.available() and sega_live.allowed_for(test_data()):
+            gender=await asyncio.to_thread(resolve_sega_gender,uid,auth.sega_gender)
+            sega_audio=sega_live.CallAudio(gender)
         startup_started=time.monotonic()
         base=internal_base(ws.scope)
         await emit(dict(type='status',state='connecting',message='正在连接豆包语音…'))
@@ -419,7 +436,8 @@ async def live(ws:WebSocket):
                         return
                     await asyncio.to_thread(store_plan,uid,test_data(),controller)
                     if checkpoint:checkpoint.request()
-                    payload=upstream.session_payload(cfg,instructions=controller.instructions())
+                    instructions=controller.instructions()
+                    payload=upstream.session_payload(cfg,instructions=instructions)
                     payload['type']='session.update'
                     pending_versions.append(controller.version)
                     RUNTIMES[uid]['sent_policy_version']=controller.version
@@ -430,7 +448,10 @@ async def live(ws:WebSocket):
                     signal=await queue.get()
                     if isinstance(signal,DemoStart):
                         if not controller.start_demo(signal.evidence_id):continue
-                    else:controller.concern(signal.evidence_ids,signal.detector_version,signal.target_scales)
+                    else:
+                        if not controller.demo_mode and not controller.triggered:
+                            continue
+                        controller.concern(signal.evidence_ids,signal.detector_version,signal.target_scales)
                     await update_policy()
             monitor=ScreeningMonitor(controller,update_policy,provider=policy.detector,emit=emit,history=context['turns'])
             RUNTIMES[uid]['monitor']=monitor
@@ -441,6 +462,8 @@ async def live(ws:WebSocket):
                 checkpoint_uploads.add(sync_task)
                 sync_task.add_done_callback(checkpoint_uploads.discard)
                 try:
+                    if state.live_safety:
+                        return
                     await interrupt('review_checkpoint')
                     await remote.send(json.dumps({'type':'speech_text_buffer.commit',
                         'text':'我先把咱们刚才聊的内容梳理一下，稍等我一小会儿，马上回来跟你接着说。'},ensure_ascii=False))
@@ -453,7 +476,7 @@ async def live(ws:WebSocket):
                     # The same live call remains available throughout. If the
                     # person spoke during review, let the model answer them and
                     # do not inject a competing scripted greeting.
-                    if monitor.user_count==start_user_count and session_end_code!='user_voice_finish':
+                    if not state.live_safety and monitor.user_count==start_user_count and session_end_code!='user_voice_finish':
                         await interrupt('review_return')
                         await remote.send(json.dumps({'type':'speech_text_buffer.commit',
                             'text':'你好呀，我回来了，我们继续吧。'},ensure_ascii=False))
@@ -470,13 +493,25 @@ async def live(ws:WebSocket):
                 schedule_outbox_retry(uid,auth.token,base,recorder.box.path)
             greeting=Utterance('greeting','assistant','turn_0',text=upstream.GREETING,final=True,occurred_at=utc_now())
             state.responses['greeting']=greeting;state.active_response='greeting'
+            if sega_audio:sega_audio.played.add(greeting.message_id)
             await persist(greeting);await emit(greeting.public(True))
             await remote.send(json.dumps({'type':'speech_text_buffer.commit','text':upstream.GREETING},ensure_ascii=False))
             finishing=asyncio.Event()
+            pending_comfort={}
             async def interrupt(reason):
                 entries=state.interrupt()
+                if reason in ('user_started_speaking','manual'):
+                    pending_comfort.clear()
+                    for task in tuple(safety_tasks):
+                        task.cancel()
+                    if state.safety_reply is not None:
+                        state.active_response=None
+                        state.safety_reply=None
                 await emit(dict(type='playback.clear',reason=reason))
                 for entry in entries:
+                    if not entry.scripted_text and (entry.turn_id in suppressed_turns or entry.key in held_replies):
+                        entry.text=''
+                        continue
                     if not entry.recorded and entry.text.strip():
                         await persist(entry);await emit(entry.public(True))
                 if entries:
@@ -486,53 +521,93 @@ async def live(ws:WebSocket):
                 closing_response=None
                 closing_announced=False
                 supplemented_turn=None
-                async for raw_event in remote:
-                    event=upstream.decode_event(raw_event);kind=event['type']
-                    transport['remote_events']+=1;transport['last_remote_event']=kind
-                    transport['last_remote_event_at']=time.monotonic()
-                    if session_end_code=='user_voice_finish':
-                        if kind=='session.closed':break
-                        continue
-                    if kind=='session.updated' and pending_versions:
-                        applied=pending_versions.pop(0)
-                        RUNTIMES[uid]['applied_policy_version']=applied
-                        await emit(dict(type='screening.policy_applied',version=applied))
-                    if kind=='conversation.item.input_audio_transcription.started':
-                        closing_response=None
-                        closing_announced=False
+                buffered={};crisis_turns=set();comfort_index=0
+
+                async def user_started_speaking():
+                    nonlocal closing_response, closing_announced
+                    suppressed_turns.update(crisis_turns)
+                    crisis_turns.clear()
+                    # A held reply may have finished its audio but not its text.
+                    for events in buffered.values():
+                        suppressed_turns.add(events[0][1].turn_id)
+                        for _,old,_ in events:
+                            old.interrupted=True;old.text=''
+                    buffered.clear()
+                    closing_response=None
+                    closing_announced=False
+                    controller.end_after_response=False
+                    await interrupt('user_started_speaking')
+
+                async def send_comfort(turn_id):
+                    entry=pending_comfort.pop(turn_id,None)
+                    if entry is None or entry.interrupted or finishing.is_set():return
+                    state.queued_speech=entry
+                    try:
+                        await remote.send(json.dumps({'type':'speech_text_buffer.commit',
+                            'text':entry.scripted_text},ensure_ascii=False))
+                    except Exception:
+                        # Cloud TTS is optional for retaining the local care text.
+                        entry.final=True
+                        entry.done=True
+                        if state.queued_speech is entry:
+                            state.queued_speech=None
+                        await emit(entry.public(True))
+                        logger.warning('voice_safety_tts_unavailable')
+
+                async def delayed_comfort(turn_id):
+                    await asyncio.sleep(.6)
+                    await send_comfort(turn_id)
+
+                async def safety_override(user,reason):
+                    nonlocal comfort_index
+                    if user.turn_id in suppressed_turns:return
+                    suppressed_turns.add(user.turn_id)
+                    for key,events in list(buffered.items()):
+                        if events[0][1].turn_id == user.turn_id:
+                            buffered.pop(key)
+                    for old in state.responses.values():
+                        if old.turn_id==user.turn_id and not old.scripted_text:
+                            old.interrupted=True;old.text=''
+                    if reason=='safety_override':
+                        controller.stage='urgent';controller.pending=None
+                        controller.history_danger_unresolved=True
+                        controller.current_safety_discussed=False
                         controller.end_after_response=False
-                        await interrupt('user_started_speaking')
-                    entry,public=state.apply(event)
-                    if entry and kind=='conversation.item.input_audio_transcription.started':
-                        last_activity=time.monotonic()
-                        if sega_audio:sega_audio.start(entry)
-                    if sega_audio and entry and kind=='conversation.item.input_audio_transcription.failed':
-                        sega_audio.reset()
-                    end_requested = bool(public and public['type']=='transcript.final'
-                                         and entry.role=='user' and explicit_end_request(entry.text))
-                    if entry and kind=='conversation.item.input_audio_transcription.completed' and entry.final:
-                        last_activity=time.monotonic()
-                        if sega_audio and public and not end_requested:sega_audio.finish_turn(entry,state.responses)
+                        controller.defer_collection_turns=0
+                        controller.signals=list(dict.fromkeys([*controller.signals,user.message_id]))
+                        controller.version+=1
+                    message=next_comfort_message(comfort_index);comfort_index+=1
+                    care=state.queue_speech(message,user,prefix='safety_')
+                    state.queued_speech=None  # Wait for the cancel barrier or timer.
+                    care.text=message
+                    pending_comfort[user.turn_id]=care
+                    await emit(dict(type='playback.clear',reason=reason))
+                    await emit(care.public())
+                    with suppress(Exception):await remote.send(json.dumps({'type':'response.cancel'}))
+                    task=asyncio.create_task(delayed_comfort(user.turn_id))
+                    safety_tasks.add(task);task.add_done_callback(safety_tasks.discard)
+                    await persist(user)
+                    saved=replace(care,final=True)
+                    await persist(saved);care.recorded=saved.recorded
+                    if reason=='safety_override':await update_policy()
+
+                async def release_reply(key):
+                    events=buffered.pop(key,[])
+                    held_replies.discard(key)
+                    for event,reply,public in events:
+                        if not reply.interrupted:await deliver_reply(event,reply,public)
+
+                async def deliver_reply(event,entry,public):
+                    nonlocal closing_response,closing_announced,supplemented_turn,last_activity
+                    kind=event['type']
                     if public:
                         if public['type']=='transcript.final':
                             transport['last_final_role']=entry.role
                             transport['last_final_at']=time.monotonic()
                             await persist(entry)
-                            if end_requested:
-                                session_end_code='user_voice_finish'
-                                analyze_on_close=True
-                                await emit(public)
-                                await emit(dict(type='playback.clear',reason='user_voice_finish'))
-                                await emit(dict(type='dialogue.finished'))
-                                finishing.set()
-                                continue
                             version=controller.version;controller.observe(entry)
                             monitor.observe(entry)
                             if version!=controller.version:await update_policy()
-                            if entry.role=='user' and controller.stage=='reviewing' and not review_tasks:
-                                snapshot_hash=monitor.snapshot()['source_snapshot_hash']
-                                task=asyncio.create_task(review_checkpoint(snapshot_hash,monitor.user_count))
-                                review_tasks.add(task);task.add_done_callback(review_tasks.discard)
                         await emit(public)
                     if kind.startswith('response.output_') and entry and not entry.interrupted and controller.end_after_response and not closing_announced:
                         closing_response=closing_response or entry.message_id
@@ -564,8 +639,121 @@ async def live(ws:WebSocket):
                             # Browser acknowledges finish after its queued audio
                             # drains. Closing the socket here truncates playback.
                             closing_response=None
+                async for raw_event in remote:
+                    event=upstream.decode_event(raw_event);kind=event['type']
+                    transport['remote_events']+=1;transport['last_remote_event']=kind
+                    transport['last_remote_event_at']=time.monotonic()
+                    if session_end_code=='user_voice_finish':
+                        if kind=='session.closed':break
+                        continue
+                    if kind=='session.updated' and pending_versions:
+                        applied=pending_versions.pop(0)
+                        RUNTIMES[uid]['applied_policy_version']=applied
+                        await emit(dict(type='screening.policy_applied',version=applied))
+                    if kind=='conversation.item.input_audio_transcription.started':
+                        if state.live_safety is None:
+                            await user_started_speaking()
+                    if kind in ('conversation.item.input_audio_transcription.delta',
+                                'conversation.item.input_audio_transcription.completed') and state.live_safety:
+                        if not any((event.get(field) or '').strip() for field in ('text','delta','transcript')):
+                            continue  # Silence in the next listening slot.
+                    previous_response=state.active_response
+                    entry,public=state.apply(event)
+                    if (public and entry.role=='user' and entry.text.strip() and state.safety_reply
+                            and kind in ('conversation.item.input_audio_transcription.delta',
+                                         'conversation.item.input_audio_transcription.completed')
+                            and entry.turn_id!=state.safety_reply.turn_id and entry.key==state.active_user):
+                        await user_started_speaking()
+                    if entry and kind=='conversation.item.input_audio_transcription.started':
+                        last_activity=time.monotonic()
+                        if sega_audio:sega_audio.start(entry)
+                    if sega_audio and entry and kind=='conversation.item.input_audio_transcription.failed':
+                        sega_audio.reset()
+                    end_requested = bool(public and public['type']=='transcript.final'
+                                         and entry.role=='user' and explicit_end_request(entry.text))
+                    if entry and kind=='conversation.item.input_audio_transcription.completed' and entry.final:
+                        last_activity=time.monotonic()
+                        if sega_audio and public and not end_requested:sega_audio.finish_turn(entry,state.responses)
+                    if public and entry.role=='user':
+                        if public['type']=='transcript.final':
+                            transport['last_final_role']=entry.role
+                            transport['last_final_at']=time.monotonic()
+                            explicit_crisis=is_explicit_crisis_text(entry.text)
+                            if not explicit_crisis:
+                                await persist(entry)
+                            if end_requested:
+                                session_end_code='user_voice_finish'
+                                analyze_on_close=True
+                                await emit(public)
+                                await emit(dict(type='playback.clear',reason='user_voice_finish'))
+                                await emit(dict(type='dialogue.finished'))
+                                finishing.set()
+                                continue
+                            version=controller.version;controller.observe(entry)
+                            if explicit_crisis:
+                                controller.stage='urgent';controller.pending=None
+                                controller.end_after_response=False
+                            monitor.observe(entry)
+                            if version!=controller.version and not explicit_crisis:await update_policy()
+                            if entry.role=='user' and controller.stage=='reviewing' and not review_tasks:
+                                snapshot_hash=monitor.snapshot()['source_snapshot_hash']
+                                task=asyncio.create_task(review_checkpoint(snapshot_hash,monitor.user_count))
+                                review_tasks.add(task);task.add_done_callback(review_tasks.discard)
+                        await emit(public)
+                        if public['type']=='transcript.final':
+                            if explicit_crisis:
+                                await safety_override(entry,'safety_override')
+                            else:
+                                if is_crisis_context(entry.text):crisis_turns.add(entry.turn_id)
+                                for key,events in list(buffered.items()):
+                                    reply=events[0][1]
+                                    if reply.turn_id!=entry.turn_id:continue
+                                    if entry.turn_id not in crisis_turns:
+                                        await release_reply(key)
+                                    elif any(is_provider_refusal(part['text']) for _,_,part in events if part):
+                                        await safety_override(entry,'safety_refusal_override')
+                                        break
+                                    elif reply.final and reply.text.strip():
+                                        await release_reply(key)
+                    if entry and entry.role=='assistant' and kind.startswith('response.output_'):
+                        user=state.users.get(state.active_user)
+                        if entry.turn_id in suppressed_turns and not entry.scripted_text:
+                            entry.interrupted=True;entry.text=''
+                            if kind=='response.output_audio.started':
+                                state.active_response=entry.key
+                            elif state.active_response==entry.key:
+                                state.active_response=previous_response
+                            if kind=='response.output_audio.done':await send_comfort(entry.turn_id)
+                            continue
+                        # Nothing from an unfinished ASR turn may escape before
+                        # the user's final words determine the safety context.
+                        waiting_user=bool(user and not user.final and user.turn_id==entry.turn_id)
+                        guarded=entry.turn_id in crisis_turns and not entry.scripted_text
+                        if not entry.scripted_text and (waiting_user or guarded):
+                            held_replies.add(entry.key)
+                            buffered.setdefault(entry.key,[]).append((event,entry,public))
+                            if guarded and is_provider_refusal(entry.text):
+                                await safety_override(user,'safety_refusal_override')
+                            elif not waiting_user and entry.final and entry.text.strip():
+                                await release_reply(entry.key)
+                            continue
+                        await deliver_reply(event,entry,public)
                     elif kind=='response.canceled':
+                        # Cancellation acknowledges the request, not the end of
+                        # default TTS. Its anonymous PCM can still be in flight.
                         await emit(dict(type='status',state='interrupted',message='已打断旧回复，可以继续说。'))
+                    elif kind=='response.done':
+                        user=state.users.get(state.active_user)
+                        identifier=event.get('response_id') or (event.get('response') or {}).get('id')
+                        ended=state.responses.get(state.aliases.get(identifier))
+                        if state.live_safety and state.live_safety.turn_id in pending_comfort:
+                            if ended is None or ended.turn_id==state.live_safety.turn_id:
+                                await send_comfort(state.live_safety.turn_id)
+                        elif user and user.turn_id in crisis_turns and any(
+                                events[0][1].turn_id==user.turn_id for events in buffered.values()):
+                            # The provider ended the reply without verifiable text.
+                            await safety_override(user,'safety_refusal_override')
+                            await send_comfort(user.turn_id)
                     elif kind=='session.closed':break
             async def receive_client():
                 nonlocal client_closed,last_frame,last_activity,mic_enabled,analyze_on_close
@@ -665,8 +853,8 @@ async def live(ws:WebSocket):
                     await remote.send(json.dumps({'type':'session.close'}))
                     with suppress(TimeoutError):await asyncio.wait_for(asyncio.shield(receiver),2)
             finally:
-                for task in (*tasks,*review_tasks):task.cancel()
-                await asyncio.gather(*tasks,*review_tasks,return_exceptions=True)
+                for task in (*tasks,*review_tasks,*safety_tasks):task.cancel()
+                await asyncio.gather(*tasks,*review_tasks,*safety_tasks,return_exceptions=True)
                 if checkpoint_uploads:
                     await asyncio.gather(*checkpoint_uploads,return_exceptions=True)
     except RecordError:
@@ -702,12 +890,18 @@ async def live(ws:WebSocket):
                 if checkpoint:await checkpoint.close()
                 if recorder:
                     try:
+                        for care in state.responses.values():
+                            if not care.scripted_text and (care.turn_id in suppressed_turns or care.key in held_replies):
+                                care.interrupted=True;care.text=''
+                            if care.key.startswith('safety_') and care.text.strip() and not care.final:
+                                care.final=True
+                                await emit(care.public(True))
                         for entry in state.unfinished():
                             if entry.role=='assistant':entry.interrupted=not entry.done
                             await persist(entry)
                         result=await asyncio.to_thread(recorder.finish)
-                        if (sega_audio and analyze_on_close and result['type']=='records.saved'
-                                and session_end_code in ('normal','silence_timeout','user_voice_finish')):
+                        if (sega_audio and result['type']=='records.saved'
+                                and session_end_code in ('normal','silence_timeout','user_voice_finish','timeout_or_disconnect')):
                             try:await asyncio.to_thread(sega_live.enqueue,uid,result['recording_session_id'],sega_audio)
                             except Exception:logger.warning('sega_voice_enqueue_failed')
                         if controller.enabled and result['type']=='records.saved':
@@ -716,6 +910,7 @@ async def live(ws:WebSocket):
                             if result['recording_session_id'] not in controller.history_session_ids:
                                 controller.history_session_ids.append(result['recording_session_id'])
                             await asyncio.to_thread(store_plan,uid,test_data(),controller)
+                        if result['type']=='records.saved' and (controller.enabled or controller.stage=='urgent'):
                             try:await asyncio.to_thread(save_result,uid,result['recording_session_id'],controller)
                             except Exception:await emit(dict(type='screening.result_failed',message='对话文字已保存，辅助采集结果未能确认保存，后续需从原话重新核实。'))
                         final_result=result

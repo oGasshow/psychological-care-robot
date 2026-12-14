@@ -125,6 +125,9 @@ def test_normal_collection_continues_across_scales_after_first_item_if_invited()
  s=Screening(True)
  s.core_only=s.direct_collection=True
  s.review_mode='post_session'
+ s.concern(['previous-sega-source'],'sega-followup-v1',['PHQ-9','GAD-7'])
+ s.stage='collecting'
+ s.preferred_item=('GAD-7',1)
  s.observe(utter('我最近心情很低落。我最近经常感觉很焦虑。'))
  assert set(s.target_scales)=={'PHQ-9','GAD-7'}
  s.observe(utter('最近两周，大概有几天感到紧张或焦虑？','assistant'))
@@ -134,8 +137,8 @@ def test_normal_collection_continues_across_scales_after_first_item_if_invited()
  s.observe(reply)
  assert s.supplemental_question(reply,5) is None
  s.observe(utter('你可以继续问我。'))
- question=s.supplemental_question(reply,6)
- assert question_item(question,'PHQ-9')==2
+ assert s.supplemental_question(reply,6) is None
+ assert s.current()[:2]==('PHQ-9',2)
  s.observe(utter('你不要老是问我这种问题，好不好？'))
  assert s.stage=='declined' and s.supplemental_question(reply,7) is None
 
@@ -159,3 +162,63 @@ def test_normal_safety_check_accepts_scoped_spoken_denial():
 def test_checkpoint_denies_another_owner(actors):
  a,b=actors;s=controller();sid=upload(a,[])
  with pytest.raises(ValueError,match='not_owned'):save_checkpoint(b.uid,sid,s,{})
+
+
+@pytest.mark.parametrize('text',[
+ '你有什么解决方法吗？','有什么办法可以改善？','我该怎么做？','怎么调节心情？','如何缓解？','教教我','帮我想想','我们聊聊别的吧','你喜欢什么音乐？'])
+def test_help_request_defers_collection_without_losing_progress(text):
+ from app.voice.screening import user_asks_question_or_help,CORE_OPENERS
+ assert user_asks_question_or_help(text)
+ s=Screening(True,'fictional');s.core_only=True;s.direct_collection=True
+ s.concern(['fictional-signal'],'test',['PHQ-9']);s.stage='collecting';s.preferred_item=('PHQ-9',4)
+ s.answers['PHQ-9:1']={'value':1,'evidence_ids':['already-saved']}
+ question=utter(CORE_OPENERS['PHQ-9',4],'assistant');s.observe(question)
+ assert s.question_key=='PHQ-9:4'
+ s.collection_feedback='刚才的回答还不能确定该条目频率，请温和补问一次。'
+ s.pending=(1,'old-answer');s.confirmation_asked=True
+ saved=dict(s.answers)
+ s.observe(utter(text))
+ assert s.stage=='collecting' and s.defer_collection_turns==1
+ assert s.answers==saved and s.target_scales==['PHQ-9']
+ assert s.question_key is None and s.question_context is None and s.question_followup is None
+ assert s.pending is None and s.collection_feedback is None and not s.confirmation_asked
+ prompt=s.instructions()
+ assert '优先回应用户' in prompt and '本轮不要追问任何量表或频率问题' in prompt
+ assert CORE_OPENERS['PHQ-9',4] not in prompt and '下一次回应先接住用户经历，再自然衔接' not in prompt
+ reply=utter('可以先做一点轻缓的活动，给自己留一小段休息时间。','assistant');version=s.version;s.observe(reply)
+ assert s.defer_collection_turns==0 and s.collection_feedback is None and s.version>version
+ assert s.supplemental_question(reply,8) is None
+ s.observe(utter('谢谢，你可以继续问。'))
+ s.observe(utter(CORE_OPENERS['PHQ-9',4],'assistant'))
+ s.observe(utter('有几天。'))
+ assert s.answers['PHQ-9:4']['value']==1 and s.answers['PHQ-9:1']==saved['PHQ-9:1']
+
+
+@pytest.mark.parametrize('text',[
+ '还有什么想问？','你可以继续问','有哪些选项？','你说的是最近两周吗？','完全没有是什么意思？','有几天。','大概五天。'])
+def test_collection_clarification_and_frequency_are_not_help_detours(text):
+ from app.voice.screening import user_asks_question_or_help
+ assert not user_asks_question_or_help(text)
+
+
+@pytest.mark.parametrize('buffer,answer,value',[
+    ('不用急着回答，按你舒服的节奏来就好。','几乎每天',3),('没关系，不着急。慢慢想。','有几天',1)])
+def test_buffer_preserves_frequency_question_and_source(buffer,answer,value):
+    from app.voice.screening import CORE_OPENERS
+    s=Screening(True,'test');s.core_only=s.direct_collection=True
+    s.concern(['source'],'test',['PHQ-9']);s.stage='collecting';s.preferred_item=('PHQ-9',4)
+    original=utter(CORE_OPENERS['PHQ-9',4],'assistant');s.observe(original)
+    reassurance=utter(buffer,'assistant');s.observe(reassurance)
+    assert s.question_key=='PHQ-9:4' and s.question_context is original
+    assert s.supplemental_question(reassurance,8) is None
+    s.observe(utter(answer))
+    assert s.answers['PHQ-9:4']['value']==value
+    assert s.answers['PHQ-9:4']['question_context_id']==original.message_id
+
+@pytest.mark.parametrize('following',['没关系，我们今天先结束吧。','慢慢说，你想去哪里散步？','没关系，最近两周有几天睡不着？'])
+def test_reassurance_prefix_does_not_bind_later_answer_to_old_question(following):
+    from app.voice.screening import CORE_OPENERS
+    s=Screening(True,'test');s.core_only=s.direct_collection=True
+    s.concern(['source'],'test',['PHQ-9']);s.stage='collecting';s.preferred_item=('PHQ-9',4)
+    s.observe(utter(CORE_OPENERS['PHQ-9',4],'assistant'));s.observe(utter(following,'assistant'))
+    assert s.question_key!='PHQ-9:4'

@@ -1,6 +1,9 @@
 """Build an experimental SEGA tensor bundle from three aligned voice turns."""
 import argparse
+import io
 import json
+import struct
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -83,11 +86,27 @@ def extract(config, source, pcm, destination):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('config', 'source', 'audio', 'destination'):
-        parser.add_argument(name, type=Path)
+    parser.add_argument('--pipe', action='store_true')
+    parser.add_argument('config', type=Path)
+    for name in ('source', 'audio', 'destination'):
+        parser.add_argument(name, type=Path, nargs='?')
     args = parser.parse_args()
     try:
-        extract(json.loads(args.config.read_text(encoding='utf-8-sig')),
-                json.loads(args.source.read_text(encoding='utf-8')), args.audio.read_bytes(), args.destination)
+        config=json.loads(args.config.read_text(encoding='utf-8-sig'))
+        if args.pipe:
+            raw=sys.stdin.buffer.read(12*1024*1024+1)
+            if len(raw)>12*1024*1024 or len(raw)<4:
+                raise ValueError('invalid_pipe_input')
+            length=struct.unpack('!I',raw[:4])[0]
+            if length>1024*1024 or len(raw)<4+length:
+                raise ValueError('invalid_pipe_source')
+            destination=io.BytesIO()
+            extract(config,json.loads(raw[4:4+length]),raw[4+length:],destination)
+            sys.stdout.buffer.write(destination.getvalue())
+        else:
+            if not all((args.source,args.audio,args.destination)):
+                raise ValueError('source_audio_destination_required')
+            extract(config,json.loads(args.source.read_text(encoding='utf-8')),
+                    args.audio.read_bytes(),args.destination)
     except Exception as exc:
         raise SystemExit(type(exc).__name__) from None

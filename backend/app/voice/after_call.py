@@ -1,15 +1,18 @@
 """Durable after-call review. Model calls never hold a database write lock."""
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 import uuid
-from sqlalchemy import Column, Integer, String, JSON, ForeignKey
+from sqlalchemy import Column, Integer, String, JSON, ForeignKey, and_, or_
 from ..database import Base
 from ..robot_records import RecordSession, RecordMessage, transaction, now, summary as session_view
-from ..care.service import effective, later
+from ..care.service import effective_map, later
 from . import concern_detector
 from .screening_policy import collection_policy
 from .transcripts import Utterance
 
+
+logger=logging.getLogger(__name__)
 
 class AfterCallReview(Base):
     __tablename__ = 'robot_voice_after_call_reviews'
@@ -73,8 +76,9 @@ def snapshot(db, target):
     rows = db.query(RecordMessage).filter(RecordMessage.recording_session_id.in_(ids),
         RecordMessage.text_status == 'completed').order_by(RecordMessage.id.desc()).limit(240).all()[::-1]
     entries, refs = [], {}
+    drafts = effective_map(db, rows)
     for row in rows:
-        draft = effective(db, row)
+        draft = drafts[row.id]
         entry = Utterance(f'after_call:{row.id}:{draft["input_revision"]}', row.role,
             row.turn_id or 'saved', text=draft['effective_content'], final=True, occurred_at=row.occurred_at)
         entries.append(entry)
@@ -99,6 +103,26 @@ def has_open_call(db, target):
         RecordSession.external_session_id.startswith('voice_'), RecordSession.state == 'open').first() is not None
 
 
+def _changed_snapshot(db, target):
+    value = snapshot(db, target)
+    if value is None:
+        return None
+    data, refs = value
+    review = db.get(AfterCallReview, target.id)
+    if review is None or review.input_hash != data['source_snapshot_hash']:
+        return review, data, refs
+    return None
+
+
+def _due_reviews(db, stamp):
+    return db.query(AfterCallReview).filter(or_(
+        AfterCallReview.state == 'pending',
+        and_(AfterCallReview.state == 'retry_wait',
+             or_(AfterCallReview.next_retry_at.is_(None), AfterCallReview.next_retry_at <= stamp)),
+        and_(AfterCallReview.state == 'running',
+             or_(AfterCallReview.lease_until.is_(None), AfterCallReview.lease_until <= stamp))))
+
+
 class ReviewWorker:
     def __init__(self, *, clock=now, assessor=None):
         self.clock, self.assessor = clock, assessor
@@ -108,19 +132,21 @@ class ReviewWorker:
             return 0
         created = 0
         start=(datetime.fromisoformat(self.clock().replace('Z','+00:00'))-timedelta(days=7)).isoformat().replace('+00:00','Z')
-        with transaction(True) as db:
+        with transaction(False) as db:
             targets = db.query(RecordSession).filter(RecordSession.state == 'closed',
                 RecordSession.started_at >= start,
                 RecordSession.source == 'doubao_realtime',
                 RecordSession.external_session_id.startswith('voice_')).order_by(RecordSession.id.desc()).limit(limit).all()
-            for target in targets:
-                value = snapshot(db, target)
-                if value is None:
+            candidates = [target.id for target in targets if _changed_snapshot(db, target)]
+        for sid in candidates:
+            with transaction(True) as db:
+                target = db.get(RecordSession, sid)
+                if target is None or target.state != 'closed' or target.started_at < start:
                     continue
-                data, refs = value
-                row = db.get(AfterCallReview, target.id)
-                if row and row.input_hash == data['source_snapshot_hash']:
+                change = _changed_snapshot(db, target)
+                if change is None:
                     continue
+                row, data, refs = change
                 if row is None:
                     row = AfterCallReview(session_id=target.id, owner=target.user_id)
                     db.add(row)
@@ -134,13 +160,22 @@ class ReviewWorker:
         if not enabled():
             return None
         stamp = self.clock()
-        with transaction(True) as db:
-            rows = db.query(AfterCallReview).filter(AfterCallReview.state.in_(
-                ('pending', 'retry_wait', 'running'))).order_by(AfterCallReview.session_id).all()
-            for row in rows:
-                if row.state == 'running' and row.lease_until and row.lease_until > stamp:
+        with transaction(False) as db:
+            due = _due_reviews(db, stamp).with_entities(AfterCallReview.session_id).order_by(AfterCallReview.session_id)
+            ids = [sid for sid, in due]
+        if not ids:
+            return None
+        for sid in ids:
+            with transaction(False) as db:
+                target = db.get(RecordSession, sid)
+                # Invalid snapshots still need invalidation, even while a
+                # live call blocks an otherwise valid review.
+                if (target is not None and target.state == 'closed'
+                        and has_open_call(db, target) and snapshot(db, target) is not None):
                     continue
-                if row.state == 'retry_wait' and row.next_retry_at and row.next_retry_at > stamp:
+            with transaction(True) as db:
+                row = _due_reviews(db, stamp).filter_by(session_id=sid).first()
+                if row is None:
                     continue
                 target = db.get(RecordSession, row.session_id)
                 value = snapshot(db, target)
@@ -195,26 +230,9 @@ class ReviewWorker:
             if policy is None:
                 row.state, row.error_code = 'invalidated', 'review_disabled'
                 return False
-            from .collection_plan import read_plan_in_db, restore, store_plan_in_db
-            from .screening import Screening
-            plan = read_plan_in_db(db, row.owner, bool(target.is_test))
-            from .care_status import recent_completion
-            already_completed = bool(plan and not plan['needs_collection'] and
-                plan.get('completed_at') and (recent_completion(plan) or plan['completed_at'] >= (target.ended_at or target.started_at)))
-            stopped = bool(plan and plan['status'] in ('declined', 'paused'))
-            apply_task = result['decision'] == 'follow_up' and not already_completed and not stopped
-            if apply_task:
-                controller = Screening(True, policy.notice_version)
-                controller.review_mode = 'post_session'
-                controller.core_only = True
-                restore(controller, plan)
-                controller.apply_decision({**result, 'transition_ready': False}, fresh=False)
-                controller.history_session_ids = sorted(set(controller.history_session_ids +
-                    [ref['recording_session_id'] for ref in row.source_refs.values()]))
-                store_plan_in_db(db, row.owner, bool(target.is_test), controller)
             row.state, row.error_code, row.next_retry_at = 'succeeded', None, None
             row.result = dict(decision=result['decision'], detector_version=result['detector_version'],
-                target_scales=result['target_scales'], applied_to_task=apply_task,
+                target_scales=result['target_scales'], applied_to_task=False,
                 support_refs=[{**row.source_refs[e['message_id']], 'domain': e['domain']}
                     for e in result.get('evidence',[]) if e['message_id'] in row.source_refs])
         return True
@@ -260,13 +278,17 @@ def public_reviews_in_db(db, uid, is_test, limit=20):
 
 def run(stop):
     worker = ReviewWorker()
+    delay=2
     while not stop.is_set():
         try:
             from .demo_reconciliation import scan as reconcile_demo
             reconcile_demo()
             worker.scan()
             processed = worker.step()
-        except Exception:
-            processed = False
+        except Exception as error:
+            logger.warning('after_call_poll_retry error_type=%s backoff_seconds=%s',type(error).__name__,delay)
+            stop.wait(delay);delay=min(30,delay*2)
+            continue
+        delay=2
         if not processed:
             stop.wait(3)

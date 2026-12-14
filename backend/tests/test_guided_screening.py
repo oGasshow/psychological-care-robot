@@ -35,6 +35,21 @@ def test_ordinary_conversation_has_no_scales_and_no_keyword_trigger():
     assert s.stage=='companionship' and s.view()['scales']==[]
 
 
+def test_normal_mode_waits_for_sega_unless_user_requests_a_scale():
+    s=Screening(True,'purchase-v1')
+    s.core_only=s.direct_collection=True
+    s.review_mode='post_session'
+    for text in ('我讨厌上学。','有时候很孤单。','父母责骂我，今天有点难过。'):
+        say(s,text)
+        assert s.stage=='companionship' and not s.triggered
+        assert not s.view()['scales']
+    prompt=s.instructions()
+    assert '绝不主动发起PHQ-9、GAD-7' in prompt
+    assert s.supplemental_question(say(s,'我在听，慢慢说。','assistant'),8) is None
+    say(s,'我想做量表。')
+    assert s.stage=='collecting' and s.triggered
+
+
 def test_contextual_decision_replaces_ready_and_consent_gate():
     s=Screening(True,'purchase-v1')
     s.apply_decision(decision(ready=False))
@@ -105,6 +120,7 @@ def test_confirmation_requires_current_topic_window_and_symptom_polarity():
 
 def test_detector_signal_is_owner_and_evidence_scoped(actors):
     a,b=actors;s=Screening(True);entry=Utterance('known','user','t',text='虚构原话',final=True)
+    s.concern(['sega-evidence'],'sega-followup-v1',['PHQ-9'])
     api.RUNTIMES[a.uid]=dict(session_id='voice_test',queue=asyncio.Queue(maxsize=16),controller=s,
                             transcripts=type('T',(),{'users':{'known':entry}})())
     payload=dict(session_id='voice_test',evidence_ids=[entry.message_id],detector_version='test-external-detector')

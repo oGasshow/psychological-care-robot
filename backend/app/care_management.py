@@ -8,6 +8,7 @@ from .models import User
 from .robot_records import owner, transaction, now, RecordSession, RecordMessage, ResourceID, PageLimit, encode_cursor, decode_cursor, summary
 from .care.service import CareError
 from .care.report_delivery import read_report
+from .care.report_advice_cache import resolve_advice
 
 
 class ReportManager(Base):
@@ -84,6 +85,8 @@ def queries(request: Request):
     allowed = {'q', 'is_test', 'limit', 'cursor'} if request.url.path.endswith('/users') else {'is_test', 'limit', 'cursor'} if request.url.path.endswith('/sessions') else {'is_test'} if request.method == 'GET' and '/users/' in request.url.path else set()
     if '/template-reports/' in request.url.path:
         allowed={'period'}
+    if request.url.path.endswith('/template-report'):
+        allowed={'period','is_test'}
     if request.url.path.endswith('/safety-alerts'):
         allowed={'is_test','limit'}
     if any(k not in allowed or len(request.query_params.getlist(k)) != 1 for k in request.query_params):
@@ -171,6 +174,16 @@ def report_owner(db, sid):
     return row.user_id
 
 
+@router.get('/users/{uid}/template-report')
+def template_range_report(uid:ResourceID,period:Literal['three_days','week'],is_test:bool=False,mid=Depends(manager)):
+    from .care.template_report import read_template_range_report
+    with transaction() as db:
+        subject(db,uid)
+        value=read_template_range_report(db,uid,period,is_test=is_test)
+    record_access(mid,'read_template_range_report',uid)
+    return dict(report=resolve_advice(value, allow_generate=False),user_id=uid)
+
+
 @router.get('/template-reports/{sid}')
 def template_report_detail(sid:ResourceID,period:Literal['session','three_days','week']='session',mid=Depends(manager)):
     from .care.template_report import read_template_report
@@ -178,7 +191,7 @@ def template_report_detail(sid:ResourceID,period:Literal['session','three_days',
         uid=report_owner(db,sid)
         value=read_template_report(db,uid,sid,period)
     record_access(mid,'read_template_report',uid,sid)
-    return dict(report=value,user_id=uid)
+    return dict(report=resolve_advice(value, allow_generate=False),user_id=uid)
 
 
 @router.get('/reports/{sid}')

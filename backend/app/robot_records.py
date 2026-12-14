@@ -133,6 +133,7 @@ def transaction(write=False):
         elif write:
             # Match the serialized writer contract of BEGIN IMMEDIATE across devices.
             db.execute(text("SET LOCAL lock_timeout = '5s'"))
+            db.execute(text("SET LOCAL idle_in_transaction_session_timeout = '30s'"))
             db.execute(text('SELECT pg_advisory_xact_lock(783241908)'))
         else:
             db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'))
@@ -353,7 +354,18 @@ def close_session(sid: ResourceID, body: SessionClose, uid=Depends(owner)):
             if body.last_sequence_no < maximum:
                 raise RecordError(409, 'close_conflict')
             row.state, row.ended_at, row.last_sequence_no = 'closed', body.ended_at, body.last_sequence_no
-        return summary(db, row)
+        result=summary(db,row)
+    # A failed best-effort enqueue must never roll back an already committed
+    # close. The persistent worker also discovers any remaining records.
+    from .deployment import role
+    if result['is_complete'] and role()!='central':
+        try:
+            from .care.worker import Worker
+            Worker().scan(limit=25,session_id=sid)
+        except Exception as error:
+            import logging
+            logging.getLogger(__name__).warning('close_analysis_enqueue_deferred error_type=%s',type(error).__name__)
+    return result
 
 @router.delete('/sessions/{sid}', status_code=204)
 def delete_session(sid: ResourceID, uid=Depends(owner)):

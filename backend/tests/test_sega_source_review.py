@@ -5,7 +5,7 @@ from app.voice.after_call import AfterCallReview
 from test_sega_api import source
 
 
-def test_experimental_positive_requires_current_user_evidence(actors,monkeypatch):
+def test_experimental_positive_uses_current_sega_sources_without_text_review(actors,monkeypatch):
     owner,other=actors
     monkeypatch.setenv('APP_ENV','test')
     sid,users,questions=source(owner)
@@ -17,15 +17,15 @@ def test_experimental_positive_requires_current_user_evidence(actors,monkeypatch
                                     expires=0,inputs={},result=result))
         db.commit()
     path=f'/api/robot-voice/sega/sessions/{sid}'
-    assert not sega_live.followup(owner.uid,True)['marked']
+    assert sega_live.followup(owner.uid,True)['marked']
     assert owner.request('GET',path).json()['automatic_result']['model_class']==1
-    assert owner.request('GET',path).json()['automatic_result']['followup_verification']=='pending_source_review'
+    assert owner.request('GET',path).json()['automatic_result']['followup_verification']=='sega_source_current'
     with SessionLocal() as db:
         db.add(AfterCallReview(session_id=sid,owner=owner.uid,state='succeeded',input_hash='test',source_refs={},
             result={'decision':'no_signal','target_scales':[]},updated_at=now()))
         db.commit()
-    assert not sega_live.followup(owner.uid,True)['marked']
-    assert owner.request('GET',path).json()['automatic_result']['followup_verification']=='not_supported_by_user_evidence'
+    assert sega_live.followup(owner.uid,True)['marked']
+    assert owner.request('GET',path).json()['automatic_result']['followup_verification']=='sega_source_current'
     with SessionLocal() as db:
         row=db.get(AfterCallReview,sid)
         row.result={'decision':'follow_up','target_scales':['PHQ-9'], 'support_refs':[
@@ -40,7 +40,7 @@ def test_experimental_positive_requires_current_user_evidence(actors,monkeypatch
     assert owner.request('GET',path).json()['automatic_result']=={'followup_verification':'source_changed'}
 
 
-def test_assistant_words_cannot_corroborate_experimental_positive(actors):
+def test_assistant_words_in_text_review_do_not_override_sega_positive(actors):
     owner,_=actors
     sid,users,questions=source(owner)
     with SessionLocal() as db:
@@ -51,4 +51,4 @@ def test_assistant_words_cannot_corroborate_experimental_positive(actors):
             result={'decision':'follow_up','target_scales':['PHQ-9'],'support_refs':[
                 {'record_id':rid,'input_revision':0,'domain':'low_mood'} for rid in questions]},updated_at=now()))
         db.commit()
-    assert not sega_live.followup(owner.uid,True)['marked']
+    assert sega_live.followup(owner.uid,True)['marked']

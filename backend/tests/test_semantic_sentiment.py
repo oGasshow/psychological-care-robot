@@ -95,3 +95,18 @@ def test_demo_launcher_honors_selected_engine(monkeypatch,tmp_path):
     assert environment(tmp_path,cfg)['ROBOT_CARE_ANALYSIS_ENGINE']=='doubao_realtime'
     monkeypatch.setenv('ROBOT_CARE_ANALYSIS_ENGINE','rules')
     assert environment(tmp_path,cfg)['ROBOT_CARE_ANALYSIS_ENGINE']=='rules'
+
+
+
+def test_central_reports_share_semantic_identity_without_model_credentials(monkeypatch):
+    monkeypatch.setenv('DOUBAO_VOICE_API_KEY','fictional-sentiment-key')
+    monkeypatch.setenv('ROBOT_CARE_DEPLOYMENT_ROLE','edge')
+    terminal=sentiment.configuration()
+    monkeypatch.setenv('DOUBAO_VOICE_API_KEY','')
+    monkeypatch.setenv('ROBOT_CARE_DEPLOYMENT_ROLE','central')
+    assert sentiment.configuration()==terminal
+    with pytest.raises(RuntimeError,match='analysis_worker_not_allowed'):
+        sentiment.analyze('虚构文本')
+    monkeypatch.setenv('ROBOT_CARE_DEPLOYMENT_ROLE','edge')
+    with pytest.raises(RuntimeError,match='sentiment_configuration_required'):
+        sentiment.configuration()

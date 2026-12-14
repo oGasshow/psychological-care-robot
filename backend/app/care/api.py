@@ -5,11 +5,13 @@ from fastapi import APIRouter,Depends,Request,Response,Query
 from fastapi.responses import JSONResponse
 from pydantic import Field,StrictInt,model_validator,field_validator
 from sqlalchemy import func
-from ..robot_records import owner,owned,transaction,RecordMessage,RecordSession,ResourceID,PageLimit,encode_cursor,decode_cursor,now
+from ..database import SessionLocal
+from ..robot_records import bearer,owner,owned,transaction,RecordMessage,RecordSession,ResourceID,PageLimit,encode_cursor,decode_cursor,now
 from robot_client.schemas import StrictBody,ID,UTCText
 from .models import AnalysisJob,SupportPolicy,StrategyDelivery
 from .service import CareError,profile,record,enqueue,job_view,correct,effective,simulate,delivery_view,policy_view,session_status,exclusion,missing
 from .reports import report,trends_data
+from .report_advice_cache import resolve_advice
 from .providers import assessments
 from .settings import settings
 from . import session_checkin  # Register legacy rows for session deletion.
@@ -80,6 +82,8 @@ def check_query(request:Request):
     allowed={'limit','cursor'} if request.url.path.endswith('/analyses') else {'from','to'} if request.url.path.endswith('/trends') else set()
     if request.url.path.endswith('/reports/window'):
         allowed={'time_from','time_to'}
+    if request.url.path.endswith('/reports/template'):
+        allowed={'period','is_test'}
     if '/reports/template/' in request.url.path:
         allowed={'period'}
     if any(key not in allowed for key in request.query_params):
@@ -263,11 +267,29 @@ def preview_session_report(sid: ResourceID, uid=Depends(owner)):
     return value
 
 
+def template_owner(credentials=Depends(bearer)):
+    # Authentication must release its database session before the optional model call.
+    with SessionLocal() as db:
+        return owner(credentials, db)
+
+
+@router.get('/reports/template')
+def template_range_report(period:Literal['three_days','week'],is_test:bool|None=None,uid=Depends(template_owner)):
+    from .template_report import read_template_range_report
+    from ..voice.api import test_data
+    from ..deployment import edge
+    flag=False if edge() else test_data() if is_test is None else is_test
+    with transaction() as db:
+        value = read_template_range_report(db,uid,period,is_test=flag)
+    return resolve_advice(value, allow_generate=True)
+
+
 @router.get('/reports/template/{sid}')
-def template_report(sid:ResourceID,period:Literal['session','three_days','week']='session',uid=Depends(owner)):
+def template_report(sid:ResourceID,period:Literal['session','three_days','week']='session',uid=Depends(template_owner)):
     from .template_report import read_template_report
     with transaction() as db:
-        return read_template_report(db,uid,sid,period)
+        value = read_template_report(db,uid,sid,period)
+    return resolve_advice(value, allow_generate=True)
 
 
 @router.post('/reports/session/{sid}/narrative')

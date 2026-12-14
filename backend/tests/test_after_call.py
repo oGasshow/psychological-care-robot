@@ -60,30 +60,31 @@ def test_new_concerns_do_not_schedule_live_analysis():
     m=ScreeningMonitor(s,updated)
     for i in range(5):m.observe(Utterance(str(i),'user','test',text='持续两周心情低落。',final=True))
     assert m.queue.empty() and s.stage=='companionship'
-    assert '通话文字保存后' in s.instructions()
+    assert '本次只陪伴用户自然聊天' in s.instructions()
 
 
-def test_two_short_calls_create_one_persistent_task_without_scoring(actors):
+def test_two_short_calls_record_reviews_without_creating_a_task(actors):
     a,b=actors;worker=ReviewWorker(assessor=assess)
     first,_=call(a,'first',['这两周持续心情低落。'])
     assert worker.scan()==1 and not worker.step()
     assert job(first)['state']=='insufficient_data' and read_plan(a.uid,True) is None
     second,_=call(a,'second',['最近半个月低落影响了工作。'])
     assert worker.scan()==1 and worker.step()
-    plan=read_plan(a.uid,True)
-    assert plan['needs_collection'] and plan['answers']=={}
-    assert plan['target_scales']==['PHQ-9']
-    assert set(plan['history_session_ids'])=={first,second}
+    assert read_plan(a.uid,True) is None
     assert read_plan(b.uid,True) is None and read_plan(a.uid,False) is None
     assert worker.scan()==0 and not worker.step()
     reviews=a.request('GET','/api/robot-voice/after-call-reviews').json()['items']
     assert reviews[0]['state']=='succeeded'
+    assert reviews[0]['decision']=='follow_up'
     assert b.request('GET','/api/robot-voice/after-call-reviews').json()['items']==[]
 
 
 def test_pending_task_can_resume_after_current_readiness_without_a_new_trigger(actors):
+    from test_care_lifecycle import prediction
     a,_=actors;call(a,'resume',['持续两周低落。','最近半个月影响工作。'])
     worker=ReviewWorker(assessor=assess);worker.scan();assert worker.step()
+    assert read_plan(a.uid,True) is None
+    prediction(a,1)
     s=Screening(True);s.review_mode='post_session';restore(s,read_plan(a.uid,True))
     s.apply_decision(dict(decision='no_signal',target_scales=[],evidence=[],detector_version='fixture',transition_ready=False))
     assert s.stage=='waiting_context'
@@ -94,8 +95,11 @@ def test_pending_task_can_resume_after_current_readiness_without_a_new_trigger(a
 def test_confirmed_item_is_retained_for_the_next_call(actors):
     from test_guided_screening import say
     from app.voice.collection_sources import attach_sources
+    from test_care_lifecycle import prediction
     a,_=actors;call(a,'initial',['持续两周低落。','最近半个月影响工作。'])
     worker=ReviewWorker(assessor=assess);worker.scan();worker.step()
+    assert read_plan(a.uid,True) is None
+    prediction(a,1)
     s=Screening(True);s.review_mode='post_session';restore(s,read_plan(a.uid,True))
     s.apply_decision(dict(decision='no_signal',target_scales=[],evidence=[],detector_version='fixture',transition_ready=True))
     entries=[say(s,'最近两周做事缺少兴趣或乐趣的情况怎么样？','assistant'),say(s,'有几天'),
@@ -123,7 +127,7 @@ def test_timeouts_retry_persistently_and_owner_can_retry_failed_job(actors):
     assert b.request('POST',f'/api/robot-voice/after-call-reviews/{sid}/retry').status_code==404
     assert a.request('POST',f'/api/robot-voice/after-call-reviews/{sid}/retry').status_code==200
     worker.assessor=assess;assert worker.step()
-    assert job(sid)['state']=='succeeded' and read_plan(a.uid,True)['needs_collection']
+    assert job(sid)['state']=='succeeded' and read_plan(a.uid,True) is None
 
 
 def test_correction_during_inference_rejects_old_result(actors):
@@ -159,8 +163,11 @@ def test_active_call_defers_review_and_a_restart_can_reclaim_expired_lease(actor
 
 
 def test_no_signal_review_does_not_clear_an_existing_task(actors):
+    from test_care_lifecycle import prediction
     a,_=actors;call(a,'pending',['持续两周低落。','最近半个月影响工作。'])
     worker=ReviewWorker(assessor=assess);worker.scan();worker.step()
+    assert read_plan(a.uid,True) is None
+    prediction(a,1)
     old=read_plan(a.uid,True)
     call(a,'quiet',['今天散步了。','现在还想随便聊聊。'])
     async def quiet(data):return output(data,'no_signal')

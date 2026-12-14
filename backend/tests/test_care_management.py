@@ -169,3 +169,36 @@ def test_deleted_session_removes_saved_report_wording(actors, manager):
     assert a.request('DELETE',f'/api/robot-records/sessions/{sid}').status_code==204
     with SessionLocal() as db:
         assert db.get(ReportWording,sid) is None
+
+
+@pytest.mark.parametrize('period',['three_days','week'])
+def test_manager_range_reports_are_subject_scoped_and_audited(actors,manager,monkeypatch,period):
+    a,b=actors
+    monkeypatch.setattr('app.care.template_report.now',lambda:'2026-10-29T00:00:00.000000Z')
+    sid,_=saved(a,'range-a');saved(b,'range-b');saved(a,'range-test',True)
+    path=P+f'/users/{a.uid}/template-report?period={period}'
+    assert a.request('GET',path).status_code==403
+    response=manager.request('GET',path)
+    assert response.status_code==200 and response.headers['cache-control']=='no-store'
+    dto=response.json();assert dto['user_id']==a.uid and dto['report']['conversation_count']==1
+    assert [p['session_id'] for p in dto['report']['emotion_trend']['points']]==[sid]
+    assert manager.request('GET',path+'&is_test=true').json()['report']['conversation_count']==1
+    with SessionLocal() as db:
+        logs=db.query(ManagementAudit).filter_by(manager_id=manager.uid,subject_id=a.uid,action='read_template_range_report').all()
+        assert len(logs)==2 and all(row.session_id is None for row in logs)
+    assert manager.request('GET',P+f'/users/{manager.uid}/template-report?period=week').status_code==404
+    assert manager.request('GET',P+'/users/999999/template-report?period=week').status_code==404
+    for query in ('period=session','period=week&sid=1','period=week&period=week','period=week&is_test=true&is_test=false'):
+        assert manager.request('GET',P+f'/users/{a.uid}/template-report?'+query).status_code==422
+
+
+def test_manager_empty_range_is_read_only_and_audited(actors,manager):
+    a,_=actors
+    from app.robot_records import RecordSession,RecordMessage
+    from app.care.models import AnalysisJob
+    with SessionLocal() as db:before=[db.query(model).count() for model in (RecordSession,RecordMessage,AnalysisJob)]
+    response=manager.request('GET',P+f'/users/{a.uid}/template-report?period=week')
+    assert response.status_code==200 and response.json()['report']['conversation_count']==0
+    with SessionLocal() as db:
+        assert before==[db.query(model).count() for model in (RecordSession,RecordMessage,AnalysisJob)]
+        assert db.query(ManagementAudit).filter_by(action='read_template_range_report',subject_id=a.uid).count()==1

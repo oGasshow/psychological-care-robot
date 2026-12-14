@@ -126,6 +126,8 @@ def test_core_short_conversation_persists_early_items_in_selected_report(actors)
     s=Screening(True,'fictional-normal-v1')
     s.core_only=s.direct_collection=True
     s.review_mode='post_session'
+    s.concern(['prior-sega-result'],'sega-followup-v1',['PHQ-9'])
+    s.stage='collecting'
     lines=[
         ('user','你好，我想和你聊近况。'),
         ('assistant','好啊，有什么想说的吗？'),
@@ -170,8 +172,10 @@ def test_core_collection_adds_new_scale_and_follows_topics_out_of_order():
     s=Screening(True)
     s.core_only=s.direct_collection=True
     s.review_mode='post_session'
+    s.concern(['prior-sega-result'],'sega-followup-v1',['PHQ-9','GAD-7'])
+    s.stage='collecting'
     s.observe(entry('我最近觉得心情很低落。','user'))
-    assert s.target_scales==['PHQ-9']
+    assert s.target_scales==['PHQ-9','GAD-7']
     s.observe(entry('我最近反复很紧张。','user'))
     assert s.target_scales==['PHQ-9','GAD-7']
     assert s.current()[:2]==('GAD-7',1)
@@ -220,6 +224,8 @@ def test_standalone_frequency_appears_in_session_report(actors):
     s=Screening(True,'fictional-normal-v1')
     s.core_only=s.direct_collection=True
     s.review_mode='post_session'
+    s.concern(['prior-sega-result'],'sega-followup-v1',['PHQ-9'])
+    s.stage='collecting'
     utterance=entry('过去两周，大概有五天我觉得心情低落。','user')
     s.observe(utterance)
     sid=a.create('voice_core_self_report_'+uuid.uuid4().hex[:8],started_at=now()).json()['recording_session_id']
@@ -290,7 +296,9 @@ def test_report_passes_verified_scales_to_model_and_hashes_score_changes(actors)
     a,_=actors;first,second,_=seed(a);scope={'session_ids':[first,second]}
     dto=a.request('POST','/api/robot-insights/reports/preview',json={'scope':scope}).json()
     from pathlib import Path
-    (Path(__file__).resolve().parents[2]/'runtime/standard-scale-report-fixture.json').write_text(json.dumps(dto,ensure_ascii=False),encoding='utf-8')
+    fixture = Path(__file__).resolve().parents[2] / 'runtime/standard-scale-report-fixture.json'
+    fixture.parent.mkdir(parents=True, exist_ok=True)
+    fixture.write_text(json.dumps(dto, ensure_ascii=False), encoding='utf-8')
     facts=dto['report_facts'];scales=[f for f in facts['facts'] if f['kind']=='scale_result']
     assert {s['scale_id']:s['score'] for s in scales}=={'PHQ-9':12,'GAD-7':9}
     assert all(s['source_record_ids'] for s in scales)

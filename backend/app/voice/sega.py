@@ -25,22 +25,31 @@ def config():
 def status():
     python,ref=config();checkpoint=ref/'EATD/3-model/checkpoints/sega_best.pt'
     installed=python.is_file() and checkpoint.is_file() and checkpoint.stat().st_size>1000000
+    automatic=False
+    if installed:
+        from .sega_live import extractor_config,allowed_for
+        automatic=extractor_config() is not None and allowed_for(False)
     return dict(engine='SEGA-EATD-author-checkpoint',installed=installed,
         status='experimental_ready' if installed else 'not_configured',required_features=REQUIRED,
-        live_text_only_supported=False,automatic_questionnaire_trigger=False,
+        live_text_only_supported=False,automatic_questionnaire_trigger=automatic,
         message='已安装作者实模型；当前文字记录不能替代所需的对齐音频与辅助特征。' if installed else 'SEGA 运行环境或作者权重未配置。')
 
-def execute(*,fixture=False,features=None):
+def execute(*,fixture=False,features=None,features_bytes=None):
     python,ref=config()
     if not status()['installed']:return dict(status='not_configured')
     args=[str(python),'-X','utf8',str(BACKEND/'tools/sega_infer.py'),'--reference',str(ref)]
-    args+=['--fixture'] if fixture else ['--features',str(features)]
+    args+=['--fixture'] if fixture else ['--features-stdin'] if features_bytes is not None else ['--features',str(features)]
     # Model worker never needs application/cloud credentials.
     env={k:v for k,v in os.environ.items() if not any(s in k.upper() for s in ('KEY','TOKEN','PASSWORD','SECRET','DATABASE_URL'))}
     try:
-        result=subprocess.run(args,cwd=ROOT,env=env,capture_output=True,text=True,encoding='utf-8',
-            errors='replace',timeout=150,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        value=json.loads(result.stdout.strip().splitlines()[-1])
+        options=dict(cwd=ROOT,env=env,capture_output=True,timeout=150,
+                     creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if features_bytes is None:
+            result=subprocess.run(args,text=True,encoding='utf-8',errors='replace',**options)
+        else:
+            result=subprocess.run(args,input=features_bytes,**options)
+        output=result.stdout.decode('utf-8','replace') if isinstance(result.stdout,bytes) else result.stdout
+        value=json.loads(output.strip().splitlines()[-1])
         if value.get('status') not in ('succeeded','failed'):raise ValueError()
         return value
     except (OSError,ValueError,IndexError,subprocess.TimeoutExpired):return dict(status='failed',error_type='sega_execution_unavailable')
@@ -55,7 +64,9 @@ def session_status(uid,sid):
         if job and job.state=='succeeded' and job.result:
             from .care_status import automatic_review_status
             automatic_result={k:job.result[k] for k in ('model_class','engine','source_kind') if k in job.result}
-            automatic_result['followup_verification']=automatic_review_status(db,session)
+            automatic_result['followup_verification']=('sega_source_current'
+                if job.result.get('source_kind')=='automatic_voice_experimental'
+                else automatic_review_status(db,session))
             if any((db.get(InputRevision,int(identifier)).revision if db.get(InputRevision,int(identifier)) else 0)!=version
                    for identifier,version in job.result.get('input_revisions',{}).items()):
                 automatic_result={'followup_verification':'source_changed'}

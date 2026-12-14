@@ -29,7 +29,9 @@ def test_multiple_episodes_deduplicate_snapshots_and_use_scale_answer_time(actor
  restricted=preview(a,[third,fourth]);assert all(g['completed_count']==1 for g in restricted['scale_trends'])
  assert restricted['source_snapshot_hash']!=dto['source_snapshot_hash']
  from pathlib import Path
- (Path(__file__).resolve().parents[2]/'runtime/report-scale-trends-fixture.json').write_text(json.dumps(dto,ensure_ascii=False),encoding='utf8')
+ fixture = Path(__file__).resolve().parents[2] / 'runtime/report-scale-trends-fixture.json'
+ fixture.parent.mkdir(parents=True, exist_ok=True)
+ fixture.write_text(json.dumps(dto, ensure_ascii=False), encoding='utf8')
 
 def test_old_episode_score_is_revision_bound_in_report_hash(actors):
  a,_=actors;first,second,_=seed(a);s=setup_controller();third=save(a,s,'PHQ-9',[0]*9)

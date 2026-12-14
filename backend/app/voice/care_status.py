@@ -12,6 +12,26 @@ def review_days():
     return int(os.getenv('ROBOT_CARE_REASSESSMENT_DAYS', '14'))
 
 
+def sega_logit_margin():
+    try:
+        margin = float(os.getenv('ROBOT_CARE_SEGA_LOGIT_MARGIN', '1.8'))
+    except ValueError:
+        return 1.8
+    return margin if -10.0 <= margin <= 10.0 else 1.8
+
+
+def sega_risk_positive(result):
+    """Apply calibrated logit-margin gating to automatic live SEGA predictions."""
+    if not result or result.get('model_class') != 1:
+        return False
+    logits = result.get('logits')
+    if (result.get('source_kind') == 'automatic_voice_experimental'
+            and isinstance(logits, list) and len(logits) == 2
+            and all(isinstance(v, (int, float)) for v in logits)):
+        return (float(logits[1]) - float(logits[0])) >= sega_logit_margin()
+    return True
+
+
 def recent_completion(plan):
     if not plan or plan.get('needs_collection') or not plan.get('completed_at'):
         return False
@@ -54,10 +74,7 @@ def positive_source(db, uid, is_test, after=None):
                 RecordSession.id == table.session_id).filter(table.owner == uid, RecordSession.user_id == uid,
                     RecordSession.is_test == is_test, RecordSession.state != 'deleted').all():
             result = row.result if table is SegaVoiceJob else row.payload
-            if (table is SegaVoiceJob and row.state != 'succeeded') or not result or result.get('model_class') != 1:
-                continue
-            if (result.get('source_kind') == 'automatic_voice_experimental'
-                    and automatic_review_status(db,session) != 'supported_by_user_evidence'):
+            if (table is SegaVoiceJob and row.state != 'succeeded') or not result or result.get('model_class') not in (0,1):
                 continue
             # A late result from an already assessed conversation cannot reopen it.
             if after and datetime.fromisoformat((session.ended_at or session.started_at).replace('Z','+00:00')) <= datetime.fromisoformat(after.replace('Z','+00:00')):
@@ -73,8 +90,9 @@ def positive_source(db, uid, is_test, after=None):
             if any((db.get(InputRevision, rid).revision if db.get(InputRevision, rid) else 0) != version
                    for identifier, version in revisions.items() for rid in [int(identifier)]):
                 continue
-            sources.append(session)
-    return max(sources, key=lambda row: (row.ended_at or row.started_at, row.id), default=None)
+            sources.append((session, 1 if sega_risk_positive(result) else 0))
+    latest=max(sources,key=lambda item:(item[0].ended_at or item[0].started_at,item[0].id),default=None)
+    return latest[0] if latest and latest[1]==1 else None
 
 
 def profile_in_db(db, uid, is_test, *, plan=None):
@@ -144,6 +162,8 @@ def profile(uid, is_test):
 
 
 def instructions(value):
+    if value.get('collection_status') in ('paused','declined'):
+        return '尊重用户暂停或停止信息采集的选择，先自然问候，倾听并陪伴当前感受，不继续询问量表或未答方向。'
     if value['care_status'] == 'high_concern':
         return ('已有完整的对话辅助筛查结果提示需要更多关注。开场先问候，适度主动关心近况，认真回应当前感受，'
                 '避免连续追问、诊断或宣称康复，适宜时鼓励专业支持；本轮量表已完成时继续自然陪伴。')

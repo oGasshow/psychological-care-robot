@@ -232,12 +232,13 @@ def _rules(text: str) -> dict:
                 for cue in cues:
                     for match in re.finditer(re.escape(cue), clause):
                         prefix = clause[max(0, match.start() - 10):match.start()]
-                        # '不开心' is itself a negative cue; don't count its nested 开心 twice.
-                        if label == "positive" and any(
-                            clause[max(0, match.start() - 1):match.end()] == value
-                            for value in ("不开心", "不高兴")
-                        ):
-                            continue
+                        # Do not count a positive cue nested in an explicit
+                        # negative phrase (including grammatical gaps/modifiers).
+                        if label == "positive":
+                            negative_spans=[m.span() for values in _RULES['negative'].values()
+                                for word in values for m in re.finditer(re.escape(word),clause)]
+                            if any(a<=match.start() and b>=match.end() for a,b in negative_spans):
+                                continue
                         if re.search(_RULES["hypothetical_pattern"], prefix):
                             hypothetical = True
                             continue

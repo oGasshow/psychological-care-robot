@@ -112,6 +112,9 @@ def store_plan_in_db(db,uid,is_test,controller):
         controller.target_scales=list(dict.fromkeys([*old.get('target_scales',[]),*controller.target_scales]))
         controller.signals=list(dict.fromkeys([*old.get('signal_evidence',[]),*controller.signals]))
         controller.history_danger_unresolved|=old.get('history_danger_unresolved',False)
+        if old.get('trigger_origin') and controller.trigger_origin!='sega_model':
+            controller.trigger_origin=old['trigger_origin']
+        if old.get('detector_version') and not controller.detector:controller.detector=old['detector_version']
         if controller.stage=='companionship':controller.stage='waiting_context'
     if controller.core_only:
         controller.target_scales=[scale for scale in controller.target_scales if scale in CORE_TARGETS]
@@ -146,14 +149,22 @@ def prepare_sega_plan(uid,is_test):
     from .screening import Screening
     policy=collection_policy()
     if not policy.enabled or policy.demo_mode:return
+    def eligible_source(db):
+        plan = read_plan_in_db(db, uid, is_test)
+        if plan and ((plan['needs_collection'] and plan.get('target_scales')) or recent_completion(plan)):
+            return None
+        return positive_source(db, uid, is_test, plan.get('completed_at') if plan else None)
+
+    with transaction(False) as db:
+        if eligible_source(db) is None:
+            return
     with transaction(True) as db:
-        plan=read_plan_in_db(db,uid,is_test)
-        if plan and (plan['needs_collection'] or recent_completion(plan)):return
-        source=positive_source(db,uid,is_test,plan.get('completed_at') if plan else None)
+        source=eligible_source(db)
         if source is None:return
         controller=Screening(True,policy.notice_version)
         controller.core_only=True
         controller.review_mode=policy.review_mode
+        controller.trigger_origin='sega_model'
         messages=db.query(RecordMessage).filter_by(recording_session_id=source.id,role='user',text_status='completed').all()
         controller.concern([row.external_message_id for row in messages],'sega-followup-v1',['PHQ-9'])
         controller.history_session_ids=[source.id]

@@ -194,7 +194,11 @@ def test_care_N02_N03_legacy_upgrade_and_wal_recovery(actors,tmp_path,monkeypatc
     target_engine.dispose()
     def old_rows(path):
         with closing(sqlite3.connect(path)) as db:
-            return {t.name:db.execute('SELECT * FROM '+t.name+' ORDER BY id').fetchall() for t in old_tables}
+            result = {}
+            for table in old_tables:
+                primary_key = ', '.join(f'"{column.name}"' for column in table.primary_key)
+                result[table.name] = db.execute(f'SELECT * FROM "{table.name}" ORDER BY {primary_key}').fetchall()
+            return result
     before=old_rows(source)
     def run(*args):
         command=[sys.executable,'manage_records.py',*map(str,args)]

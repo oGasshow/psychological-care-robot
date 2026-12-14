@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import uuid
 from datetime import datetime,timezone,timedelta
-from sqlalchemy import func
+from sqlalchemy import func, tuple_
 from ..robot_records import RecordMessage,RecordSession,transaction,owned,now,summary as session_summary
 from .models import AnonymousProfile,InputRevision,Correction,AnalysisJob,AnalysisResult,SupportPolicy,StrategyDelivery,DeletedReference
 from ..config import SECRET_KEY
@@ -58,6 +58,28 @@ def effective(db,row):
     return dict(record_id=row.id,recording_session_id=row.recording_session_id,original_content=row.content,
                 effective_content=correction.content if correction else row.content,input_revision=revision,
                 corrected_at=correction.created_at if correction else None)
+
+def effective_map(db, rows):
+    """Read the current text of an entire message batch in the same DB snapshot."""
+    messages = {row.id: row for row in rows}
+    if not messages:
+        return {}
+    revisions = dict(db.query(InputRevision.record_id, InputRevision.revision)
+                     .filter(InputRevision.record_id.in_(messages)).all())
+    corrected_versions = [(rid, rev) for rid, rev in revisions.items() if rev > 0]
+    corrections = {}
+    if corrected_versions:
+        # Pin each lookup to the observed revision, including on READ COMMITTED.
+        current = db.query(Correction).filter(tuple_(Correction.record_id, Correction.revision).in_(corrected_versions))
+        corrections = {item.record_id: item for item in current}
+    result = {}
+    for rid, row in messages.items():
+        correction = corrections.get(rid)
+        result[rid] = dict(record_id=rid, recording_session_id=row.recording_session_id,
+                           original_content=row.content, input_revision=revisions.get(rid, 0),
+                           effective_content=correction.content if correction else row.content,
+                           corrected_at=correction.created_at if correction else None)
+    return result
 
 def invalidate(db,rid,except_job_id=None):
     jobs=db.query(AnalysisJob).filter_by(record_id=rid)

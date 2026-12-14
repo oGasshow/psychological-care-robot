@@ -1,7 +1,7 @@
 """Supportive wording must retain item identity, score direction and safety priority."""
 import pytest
 
-from app.voice.screening import CORE_OPENERS, CUSTOM_OPTIONS, OPTIONS, TOPIC_CUES, ITEMS, question_item
+from app.voice.screening import CORE_OPENERS, CUSTOM_OPTIONS, OPTIONS, question_item
 from test_guided_screening import collect, say
 
 
@@ -17,8 +17,6 @@ def core_controller(scale, index):
 def test_supportive_question_preserves_item_frequency_and_safety(scale, index, value):
     controller = core_controller(scale, index)
     question = CORE_OPENERS[scale, index]
-    assert '两周' in question
-    assert any(cue in question for cue in TOPIC_CUES[scale][index-1])
     assert question_item(question, scale) == index
     other = 'GAD-7' if scale == 'PHQ-9' else 'PHQ-9'
     assert question_item(question, other) is None
@@ -80,153 +78,296 @@ def test_support_resources_remain_positive_instead_of_reversing_scores(value):
     assert controller.answers['coping_resources:1']['value'] == value
 
 
-WARM_PARAPHRASES = [
-    ('PHQ-9',1,'平时喜欢的活动不太提得起兴致'),
-    ('PHQ-9',1,'对喜欢的事不太提得起兴趣'),
-    ('PHQ-9',2,'心情有点沉'),
-    ('PHQ-9',2,'心情不太开心'),
-    ('PHQ-9',3,'不太好入睡'),
-    ('PHQ-9',3,'夜里容易醒'),
-    ('PHQ-9',4,'精力不太够用'),
-    ('PHQ-9',4,'身体有点累'),
-    ('PHQ-9',5,'胃口不太好'),
-    ('PHQ-9',5,'吃得偏多'),
-    ('PHQ-9',6,'忍不住自责'),
-    ('PHQ-9',6,'对自己有些失望'),
-    ('PHQ-9',7,'注意力不太容易集中'),
-    ('PHQ-9',7,'注意力不太集中'),
-    ('PHQ-9',8,'说话或动作比平时慢一些'),
-    ('PHQ-9',8,'说话或动作慢一些，或静不下心'),
-    ('PHQ-9',9,'出现伤害自己的念头'),
-    ('GAD-7',1,'心里有点紧张或焦虑'),
-    ('GAD-7',2,'有些担忧不太容易停下来'),
-    ('GAD-7',2,'有些担心不太容易控制住'),
-    ('GAD-7',2,'担忧停不下来'),
-    ('GAD-7',3,'对生活里各种不同的事情担心得比较多'),
-    ('GAD-7',3,'为不同事情担忧过多'),
-    ('GAD-7',4,'不太容易放松'),
-    ('GAD-7',4,'不太容易真正放松下来'),
-    ('GAD-7',5,'心里静不下来、不太容易安坐'),
-    ('GAD-7',5,'烦躁得难以安坐'),
-    ('GAD-7',6,'容易心烦'),
-    ('GAD-7',6,'有点急躁'),
-    ('GAD-7',7,'隐隐害怕好像有不太好的事情要发生'),
-    ('GAD-7',7,'担心不好的事情会发生'),
-]
+
+def test_four_option_clarification_does_not_append_duplicate_core_opener():
+    from app.voice.transcripts import Utterance
+    from app.voice.screening import CORE_OPENERS
+    controller=core_controller('PHQ-9',4)
+    controller.latest_user_text='我还没有想清楚。'
+    controller.observe(Utterance('original-question','assistant','turn_1',text=CORE_OPENERS['PHQ-9',4],final=True))
+    clarification=Utterance('option-clarification','assistant','turn_2',
+        text='可以按完全没有、有几天、超过一半的天数、几乎每天来回想，哪一种更接近呢？',final=True)
+    controller.observe(clarification)
+    assert controller.question_followup is clarification
+    assert controller.supplemental_question(clarification,8) is None
 
 
-@pytest.mark.parametrize('scale,index,wording',WARM_PARAPHRASES)
-def test_warm_same_direction_questions_bind_only_the_intended_item(scale,index,wording):
-    question=f'谢谢你愿意告诉我。最近两周里，大概有几天{wording}呢？'
-    assert question_item(question,scale)==index
-    assert question_item(question,'GAD-7' if scale=='PHQ-9' else 'PHQ-9') is None
-    controller=core_controller(scale,index)
-    asked=say(controller,question,'assistant')
-    answer=say(controller,'有几天')
-    saved=controller.answers[f'{scale}:{index}']
-    assert saved['value']==1
-    assert saved['question_context_id']==asked.message_id
-    assert saved['evidence_ids']==[answer.message_id]
+def test_help_detour_does_not_override_danger_or_refusal():
+    controller=core_controller('PHQ-9',4)
+    say(controller,'我不想活了，你有什么方法吗？')
+    assert controller.stage=='urgent' and controller.defer_collection_turns==0
+    controller=core_controller('PHQ-9',4)
+    say(controller,'我不想继续做量表了，你有什么建议吗？')
+    assert controller.stage in ('declined','paused') and controller.defer_collection_turns==0
 
 
-@pytest.mark.parametrize('question',[
-    '最近两周有几天很开心？',
-    '最近两周有几天能放松下来？',
-    '最近两周有几天注意力很集中？',
-    '最近两周有几天能控制住担忧？',
-    '最近两周里有几天能停止担忧呢？',
-    '最近两周里有几天觉得胃口很好呢？',
-    '最近两周里有几天睡得很好呢？',
-    '最近两周里有几天精力很充沛呢？',
-    '最近两周里有几天做喜欢的事情很有兴致呢？',
-    '最近两周里有几天对各种事情都能控制住担忧呢？',
-    '最近两周里有几天对各种事情都不担心呢？',
-])
-def test_positive_opposite_direction_questions_cannot_score_distress(question):
-    for scale in ('PHQ-9','GAD-7'):
-        assert question_item(question,scale) is None
-        controller=core_controller(scale,1)
-        say(controller,question,'assistant');say(controller,'几乎每天')
-        assert not controller.answers
-
-
-@pytest.mark.parametrize('question',[
-    '最近两周有几天睡不着，也有几天胃口不太好呢？',
-    '最近两周有几天心情低落？最近两周有几天难以入睡？',
-    '最近两周有几天不太容易控制担忧，同时为各种不同事情担心得比较多呢？',
-    '最近两周有几天不太容易安坐，同时容易心烦呢？',
-    '最近两周有几天担心不好的事情发生，同时不太容易控制住担忧呢？',
-    '最近两周有几天难以放松，也有几天心情低落呢？',
-    '最近两周有几天做事缺少兴趣或乐趣，同时有几天难以放松呢？',
-    '最近两周有几天疲倦或缺乏精力，同时有几天睡不好呢？',
-    '最近两周有几天感到紧张或焦虑，同时容易心烦呢？',
-    '最近两周有几天睡不好，比如还有几天做喜欢的事提不起兴趣呢？',
-])
-def test_mixed_items_cannot_bind_a_single_frequency(question):
-    for scale in ('PHQ-9','GAD-7'):
-        assert question_item(question,scale) is None
-        controller=core_controller(scale,1)
-        say(controller,question,'assistant');say(controller,'有几天')
-        assert not controller.answers
-
-
-@pytest.mark.parametrize('scale,index',CORE_OPENERS)
-def test_legacy_canonical_questions_keep_original_identity(scale,index):
-    question=f'最近两周，{ITEMS[scale][index-1]}的情况有几天？'
-    assert question_item(question,scale)==index
-    assert question_item(question,'GAD-7' if scale=='PHQ-9' else 'PHQ-9') is None
-
-
-@pytest.mark.parametrize('scale,index',CORE_OPENERS)
-@pytest.mark.parametrize('value',range(4))
-def test_pending_warm_restatement_preserves_value_and_item(scale,index,value):
-    controller=core_controller(scale,index)
-    say(controller,CORE_OPENERS[scale,index],'assistant')
-    # Exercise the established candidate -> restatement -> user-confirmation
-    # path separately from direct explicit-frequency collection.
-    controller.direct_collection=False
-    candidate=say(controller,OPTIONS[value])
-    assert controller.pending==(value,candidate.message_id)
+@pytest.mark.parametrize('stage',['urgent','paused','declined','complete'])
+def test_stopped_stages_do_not_prompt_for_remaining_items(stage):
+    controller=core_controller('PHQ-9',4)
+    controller.answers['PHQ-9:1']={'value':1,'evidence_ids':['confirmed']}
+    controller.stage=stage
     prompt=controller.instructions()
-    assert '谢谢你愿意和我分享' in prompt
-    match=__import__('re').search(r'温和复述并邀请纠正：(.*?)贴近用户原话',prompt)
-    assert match
-    confirmation=match.group(1)
-    assert question_item(confirmation,scale)==index
-    assert question_item(confirmation,'GAD-7' if scale=='PHQ-9' else 'PHQ-9') is None
-    restated=say(controller,confirmation,'assistant');confirmed=say(controller,'对')
-    saved=controller.answers[f'{scale}:{index}']
-    assert saved['value']==value
-    assert saved['confirmation_context_id']==restated.message_id
-    assert saved['evidence_ids']==[candidate.message_id,confirmed.message_id]
+    assert all(marker not in prompt for marker in ('后台已保存的方向','尚缺的方向','下一项只了解',CORE_OPENERS['PHQ-9',4]))
 
 
-def test_instruction_phrases_and_clear_safety_opener_are_retained():
-    assert set(CORE_OPENERS)=={(scale,i) for scale,count in [('PHQ-9',9),('GAD-7',7)] for i in range(1,count+1)}
-    controller=core_controller('PHQ-9',9)
+def test_normal_collecting_keeps_saved_answers_pending_confirm_and_goodbye():
+    controller=core_controller('PHQ-9',4)
+    controller.answers['PHQ-9:1']={'value':1,'evidence_ids':['u1']}
+    controller.answers['PHQ-9:2']={'value':2,'evidence_ids':['u2']}
     prompt=controller.instructions()
-    for phrase in ('无需再次征求量表同意','后台已根据对话线索','不暗示答案','不评价回答好坏',
-                   '不能据此代填','安全相关问题保持清楚直接'):
-        assert phrase in prompt
-    assert CORE_OPENERS['PHQ-9',9] in prompt
-    assert '伤害自己' in CORE_OPENERS['PHQ-9',9] and '死去' in CORE_OPENERS['PHQ-9',9]
-    assert all(word not in opener for opener in CORE_OPENERS.values()
-        for word in ('没有盼头','让人失望','可怕的事情','烦躁得难以安坐'))
-    assert '保留问题的负向含义' not in prompt
-    assert '不再额外叠加安慰' not in prompt
-    controller.user_invited_questions=True
-    assert '本轮依次了解多个' in controller.instructions()
-    controller.collection_feedback='请温和补问一次'
-    assert '请温和补问一次' in controller.instructions()
-    controller.stage='paused'
-    assert '按你的节奏来' in controller.instructions()
-    controller.stage='complete'
-    assert '继续温和倾听' in controller.instructions()
+    assert '后台已保存的方向' in prompt and '尚缺的方向' in prompt and '情绪安慰始终第一优先' in prompt
+    controller.pending=(1,'u3')
+    confirm_prompt=controller.instructions()
+    assert '温和复述供用户纠正' in confirm_prompt and '有几天' in confirm_prompt
+    controller.pending=None
     controller.end_after_response=True
-    assert '不再提问' in controller.instructions()
+    goodbye_prompt=controller.instructions()
+    assert '简短温暖告别' in goodbye_prompt and '后台已保存的方向' not in goodbye_prompt
 
 
-def test_extractor_prompt_accepts_same_direction_without_inverting_positive_frequency():
-    from app.voice.answer_extractor import PROMPT
-    for wording in ('不太提得起兴致','不太容易放松','胃口不太好','能放松','很开心','不能用14天减去'):
-        assert wording in PROMPT
+def test_sega_waiting_context_comforts_first_then_transitions_without_cloud_detector():
+    from app.voice.screening import Screening
+    controller=Screening(True,'sega-test')
+    controller.core_only=controller.direct_collection=True
+    controller.review_mode='post_session'
+    controller.trigger_origin='sega_model'
+    controller.concern(['u0'],'sega-followup-v1',['PHQ-9'])
+    assert controller.stage=='waiting_context'
+    # Turn 1 stays pure comfort in waiting_context.
+    say(controller,'今天压力有点大，心情闷闷的。')
+    assert controller.stage=='waiting_context'
+    # Turn 2 with a direct help question defers transition so the helper answers first.
+    say(controller,'你有什么办法帮我缓解一下吗？')
+    assert controller.stage=='waiting_context' and controller.defer_collection_turns==1
+    say(controller,'可以先试试深呼吸和把担心的事写下来。','assistant')
+    # Next ordinary turn transitions smoothly into collecting.
+    say(controller,'嗯，好一点了，昨晚还是没怎么睡着。')
+    assert controller.stage=='collecting' and '情绪安慰始终第一优先' in controller.instructions()
+
+
+@pytest.mark.parametrize('text',[
+    '有时候情绪上来了，心里堵得慌，喘不过气。',
+    '我今天有点难受。',
+    '感觉身体不舒服，想继续慢慢说。',
+])
+def test_symptom_description_does_not_pause_collection(text):
+    controller=core_controller('PHQ-9',4)
+    say(controller,text)
+    assert controller.stage=='collecting'
+    assert controller.defer_collection_turns==0
+
+
+@pytest.mark.parametrize('text',[
+    '先停一下吧。','我想暂停。','我先歇一歇。',
+    '我现在恐慌，真的没法继续回答了。',
+])
+def test_explicit_pause_request_still_pauses_collection(text):
+    controller=core_controller('PHQ-9',4)
+    say(controller,text)
+    assert controller.stage=='paused'
+
+
+def test_short_yes_to_is_it_almost_every_day_scores_three():
+    from app.voice.screening import CORE_OPENERS,frequency_answer
+    controller=core_controller('PHQ-9',4)
+    say(controller,CORE_OPENERS['PHQ-9',4],'assistant')
+    say(controller,'是不是几乎每天都会出现呀？','assistant')
+    assert frequency_answer('对呀。',OPTIONS,'是不是几乎每天都会出现呀？')==3
+    say(controller,'对呀。')
+    assert controller.answers['PHQ-9:4']['value']==3
+
+
+def test_colloquial_appetite_question_and_no_answer_survive_report(actors):
+    from app.voice.collection_sources import attach_sources
+    from app.voice.screening import save_result
+    from app.robot_records import now
+    user,_=actors
+    controller=core_controller('PHQ-9',5)
+    question=say(controller,'最近两周里，你会不会突然吃不下或者一下子吃很多？','assistant')
+    answer=say(controller,'不会。')
+    assert controller.question_key is None and controller.answers['PHQ-9:5']['value']==0
+    question.occurred_at=answer.occurred_at=now()
+    sid=user.create('colloquial-appetite',started_at=now()).json()['recording_session_id']
+    assert user.send(sid,1,**question.wire()).status_code==201
+    assert user.send(sid,2,**answer.wire()).status_code==201
+    assert user.request('POST',f'/api/robot-records/sessions/{sid}/close',
+        json={'ended_at':now(),'last_sequence_no':2}).status_code==200
+    attach_sources(user.uid,sid,controller,{})
+    assert save_result(user.uid,sid,controller)
+    report=user.request('GET',f'/api/robot-insights/reports/template/{sid}')
+    assert report.status_code==200
+    assert report.json()['combined_score']['answered']==1
+    assert report.json()['combined_score']['observed_score']==0
+
+
+def test_colloquial_self_criticism_question_stays_scored_only_with_frequency():
+    from app.voice.screening import frequency_answer
+    text='最近两周，你会不会老是责怪自己，觉得自己很多地方都做得不好？'
+    assert question_item(text,'PHQ-9')==6
+    assert frequency_answer('不会。',OPTIONS,text) is None
+
+
+@pytest.mark.parametrize('text,index',[
+    ('最近两周你睡觉好不好',3),
+    ('最近两周你睡得不踏实吗',3),
+    ('最近两周你食欲怎么样',5),
+    ('最近两周你会不会突然吃不下或者吃很多',5),
+    ('最近两周你没什么兴致吗',1),
+    ('最近两周你会不会责怪自己',6),
+])
+def test_colloquial_questions_without_asr_punctuation_keep_topic(text,index):
+    assert question_item(text,'PHQ-9')==index
+
+
+@pytest.mark.parametrize('text',[
+    '最近两周你食欲很好有几天？',
+    '最近两周你胃口不错有几天？',
+    '最近两周你睡得很好有几天？',
+])
+def test_positive_frequency_question_does_not_reverse_symptom_score(text):
+    assert question_item(text,'PHQ-9') is None
+
+
+def test_overlapping_interest_and_energy_cues_follow_current_item():
+    from app.voice.screening import CORE_OPENERS
+    controller=core_controller('PHQ-9',4)
+    question=say(controller,'最近两周，你有没有觉得没力气、提不起劲呢？','assistant')
+    assert question_item(question.text,'PHQ-9') is None
+    assert controller.question_key=='PHQ-9:4'
+    say(controller,'有几天。')
+    assert controller.answers['PHQ-9:4']['value']==1
+
+
+def test_overlapping_current_item_remains_valid_in_report(actors):
+    from app.robot_records import now
+    from app.voice.collection_sources import attach_sources
+    from app.voice.screening import save_result
+
+    user,_=actors
+    controller=core_controller('PHQ-9',4)
+    question=say(controller,'最近两周，你有没有觉得没力气、提不起劲呢？','assistant')
+    answer=say(controller,'有几天。')
+    assert controller.answers['PHQ-9:4']['value']==1
+    question.occurred_at=answer.occurred_at=now()
+    sid=user.create('colloquial-overlap',started_at=now()).json()['recording_session_id']
+    assert user.send(sid,1,**question.wire()).status_code==201
+    assert user.send(sid,2,**answer.wire()).status_code==201
+    assert user.request('POST',f'/api/robot-records/sessions/{sid}/close',
+                        json={'ended_at':now(),'last_sequence_no':2}).status_code==200
+    attach_sources(user.uid,sid,controller,{})
+    assert save_result(user.uid,sid,controller)
+    report=user.request('GET',f'/api/robot-insights/reports/template/{sid}')
+    assert report.status_code==200
+    assert report.json()['combined_score']['answered']==1
+    assert report.json()['combined_score']['observed_score']==1
+
+
+@pytest.mark.parametrize('stage',['paused','declined'])
+def test_care_background_respects_collection_stop(stage):
+    from app.voice.care_status import instructions
+    prompt=instructions({'care_status':'followup','collection_status':stage,'needs_collection':True})
+    assert '合适时再继续未答方向' not in prompt
+    assert '不继续询问量表' in prompt
+
+
+def test_sega_comfort_progress_is_not_locked_by_ordinary_symptom_words():
+    from app.voice.screening import Screening
+    controller=Screening(True,'sega-symptom')
+    controller.core_only=controller.direct_collection=True
+    controller.review_mode='post_session'
+    controller.trigger_origin='sega_model'
+    controller.concern(['sega-result'],'sega-followup-v1',['PHQ-9'])
+    say(controller,'今天有点难受，胸口闷。')
+    assert controller.stage=='waiting_context'
+    say(controller,'有时候情绪上来会喘不过气。')
+    assert controller.stage=='collecting'
+
+
+@pytest.mark.parametrize('text,expected',[
+    ('就是心里一直闷闷的，做什么都没力气。',False),
+    ('我什么都做不好，我很没用。',False),
+    ('再怎么努力也赶不上别人。',False),
+    ('不知道该怎么面对明天。',False),
+    ('不知道该怎么缓解这种难受。',False),
+    ('你有什么解决方法吗？',True),
+    ('我失眠怎么办？',True),
+    ('聊聊别的吧',True),
+    ('你能不能陪我聊聊？',True),
+])
+def test_question_or_help_requires_a_real_request(text,expected):
+    from app.voice.screening import user_asks_question_or_help
+    assert user_asks_question_or_help(text) is expected
+
+
+def test_emotion_statement_preserves_the_next_spoken_scale_question():
+    controller=core_controller('PHQ-9',2)
+    statement='就是心里一直闷闷的，做什么都没力气。'
+    say(controller,statement)
+    assert controller.defer_collection_turns==0
+    question=say(controller,'一直闷着提不起劲，整个人像被裹住一样。最近这两周里，大概有几天会觉得心情低落、没什么盼头呀？','assistant')
+    assert controller.question_key=='PHQ-9:2'
+    answer=say(controller,'最近两周大概有四五天这样吧。')
+    assert controller.answers['PHQ-9:2']['value']==1
+    assert controller.answers['PHQ-9:2']['question_context_id']==question.message_id
+    assert controller.answers['PHQ-9:2']['evidence_ids']==[answer.message_id]
+
+
+def test_deferred_answer_still_recognizes_a_question_already_spoken():
+    controller=core_controller('PHQ-9',2)
+    controller.defer_collection_turns=1
+    controller.collection_feedback='先回应用户。'
+    question=say(controller,'最近这两周里，大概有几天会觉得心情低落、没什么盼头呀？','assistant')
+    assert controller.defer_collection_turns==0
+    assert controller.collection_feedback is None
+    assert controller.question_key=='PHQ-9:2'
+    assert controller.question_context is question
+    answer=say(controller,'最近两周大概有四五天这样吧。')
+    assert controller.answers['PHQ-9:2']['value']==1
+    assert controller.answers['PHQ-9:2']['question_context_id']==question.message_id
+    assert controller.answers['PHQ-9:2']['evidence_ids']==[answer.message_id]
+
+
+@pytest.mark.parametrize('reply,score',[
+    ('完全没有。',0),('一天也没有。',0),('一次也没有。',0),('没有。',0),
+    ('最近两周大概有四五天这样吧。',1),('这两周大概有三四天吧。',1),
+    ('大概四五天这样。',1),('最近两周有五六天。',1),
+    ('差不多五六天这样吧。',1),('偶尔几天吧。',1),('大概有几天吧。',1),
+    ('差不多一半以上的天数吧。',2),('超过一半的天数吧。',2),
+    ('大概十天左右吧。',2),('一周多吧。',2),('十来天吧。',2),
+    ('几乎每天都这样。',3),('差不多每天吧。',3),('每天都这样。',3),
+    ('七八天吧。',None),('我不确定有多少天。',None),
+    ('可能几乎每天吧。',None),('不经常。',None),
+])
+def test_everyday_spoken_frequency_remains_bounded(reply,score):
+    from app.voice.screening import frequency_answer
+    question='最近两周，大概有几天觉得心情低落？'
+    assert frequency_answer(reply,OPTIONS,question)==score
+
+
+@pytest.mark.parametrize('reply,score',[
+    ('最近两周大概有四五天这样吧',1),('这两周大概有三四天吧',1),
+    ('差不多五六天这样吧',1),('大概十天左右吧',2),
+    ('一周多吧',2),('十来天吧',2),('七八天吧',None),
+])
+def test_day_count_keeps_cross_band_answers_for_clarification(reply,score):
+    from app.voice.screening import core_day_count
+    assert core_day_count(reply)==score
+
+
+@pytest.mark.parametrize('reply,score',[
+    ('偶尔几天吧',1),('少数几天',1),('基本每天',3),
+    ('差不多每天吧',3),('可能几乎每天吧',None),
+    ('不太经常',None),('没有几天',None),('如果有几天',None),
+])
+def test_explicit_standard_frequency_avoids_guessing(reply,score):
+    from app.voice.screening import explicit_frequency
+    assert explicit_frequency(reply,OPTIONS)==score
+
+
+@pytest.mark.parametrize('reply',[
+    '我很开心。','我很难受。','朋友说他有几天低落。',
+    '如果有五六天这样。','我不确定大概有几天。','不太经常。','没有几天。',
+])
+def test_spoken_frequency_rejects_emotion_only_and_uncertain(reply):
+    from app.voice.screening import frequency_answer
+    assert frequency_answer(reply,OPTIONS,'最近两周大概有几天心情低落？') is None

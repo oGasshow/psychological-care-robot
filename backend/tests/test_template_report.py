@@ -14,12 +14,14 @@ P='/api/robot-insights/reports/template/'
 
 @pytest.fixture(autouse=True)
 def configured(monkeypatch):
+    monkeypatch.setenv('APP_ENV','test')
     monkeypatch.setenv('ROBOT_CARE_GUIDED_SCREENING_ENABLED','true')
     monkeypatch.setenv('ROBOT_CARE_PURCHASE_NOTICE_VERSION','fictional-normal-v1')
     monkeypatch.setenv('ROBOT_CARE_COLLECTION_DEMO','false')
     monkeypatch.setenv('ROBOT_CARE_ANALYSIS_ENGINE','rules')
     monkeypatch.setattr('app.care.template_report.now',lambda:CUT)
-    monkeypatch.setattr('test_scale_reports.now',lambda:'2026-11-23T01:00:00.000000Z')
+    # Scale fixture sources must be inside the fixed report window too.
+    monkeypatch.setattr('test_scale_reports.now',lambda:'2026-11-23T04:00:00.000000Z')
 
 def call(a,day='2026-11-23',texts=None,is_test=True,closed=True):
     start=f'{day}T00:01:00+08:00'
@@ -113,10 +115,98 @@ def test_missing_days_are_null_and_emotion_is_separate_from_scale(actors):
 
 def test_safety_source_not_exported_as_general_summary(actors):
     a,_=actors
-    sid=call(a,texts=['我有点不想活了都。'])
+    sid=call(a,texts=['我最近失眠。','我有点不想活了都。'])
     value=a.request('GET',P+str(sid)).json()
     assert value['support_notice'] and next(s for s in value['signals'] if s['key']=='safety')['confirmed']
     assert '不想活' not in str(value['summary_sections'])
+    paragraph, = value['suggestions']
+    assert paragraph.startswith('建议优先关注用户的当前安全状况及睡眠困扰、自伤相关表达')
+    assert '人工联系紧急联系人' in paragraph
+
+
+@pytest.mark.parametrize('texts,checked,prefix', [
+    (['我最近失眠。','我的情绪起伏很大。'], {'sleep', 'fluctuation'},
+     '建议持续关注用户的睡眠困扰、情绪波动，适当提供'),
+    (['我最近失眠。','我觉得自己没用。'], {'sleep', 'self_criticism'},
+     '建议持续关注用户的睡眠困扰、自我否定，适当提供'),
+    (['今天和朋友散步很开心。'], set(), '当前对话未见明显风险信号。建议继续保持规律作息'),
+], ids=['sleep-and-mood', 'sleep-and-self-criticism', 'no-signals'])
+def test_template_reports_share_one_paragraph_from_checked_risk_signals(actors, manager, texts, checked, prefix):
+    a, _ = actors
+    sid = call(a, texts=texts)
+    user = a.request('GET', P + str(sid))
+    admin = manager.request('GET', f'/api/care-management/template-reports/{sid}')
+    assert user.status_code == admin.status_code == 200
+    report = user.json()
+    assert {signal['key'] for signal in report['signals'] if signal['confirmed']} == checked
+    assert report['suggestions'] == admin.json()['report']['suggestions']
+    paragraph, = report['suggestions']
+    assert paragraph.startswith(prefix)
+    if checked:
+        assert '当前评估信息尚不完整' in paragraph
+
+
+def test_rolling_report_cache_is_shared_without_a_transaction_during_inference(actors, manager, monkeypatch):
+    from app.care import report_advice, report_advice_cache
+    from app.database import engine
+
+    a, b = actors
+    call(a, texts=['我最近失眠。', '我觉得自己没用。'])
+    route = P.rstrip('/') + '?period=three_days&is_test=true'
+    original = a.request('GET', route).json()
+    called = []
+
+    async def model(config, field, facts):
+        called.append(engine.pool.checkedout())
+        return '{"measures":"睡前放松练习与记录日常小成就的建议"}'
+
+    monkeypatch.setenv('APP_ENV', 'development')
+    monkeypatch.setenv('ROBOT_CARE_REPORT_ADVICE_LLM', 'true')
+    monkeypatch.setattr(report_advice, 'model_configuration',
+                        lambda: {'provider': 'doubao_realtime', 'model': 'mock', 'timeout': 15})
+    monkeypatch.setattr(report_advice, 'request_fragment', model)
+    optimized = a.request('GET', route).json()
+    assert called == [0]
+    assert optimized['source_snapshot_hash'] == original['source_snapshot_hash']
+    assert optimized['report_id'] == original['report_id']
+    assert optimized['suggestions'] != original['suggestions']
+
+    monkeypatch.setattr('app.care.template_report.now', lambda: stamp(dt(CUT) + timedelta(seconds=30)))
+    monkeypatch.setenv('ROBOT_CARE_DEPLOYMENT_ROLE', 'central')
+    path = f'/api/care-management/users/{a.uid}/template-report?period=three_days&is_test=true'
+    staff = manager.request('GET', path).json()['report']
+    assert staff['time_to'] != original['time_to']
+    assert staff['source_snapshot_hash'] == original['source_snapshot_hash']
+    assert staff['report_id'] == original['report_id']
+    assert staff['suggestions'] == optimized['suggestions']
+    assert b.request('GET', path).status_code == 403
+    assert called == [0]
+
+    with SessionLocal() as db:
+        row = db.get(report_advice_cache.TemplateAdviceCache, report_advice_cache.cache_key(staff['source_snapshot_hash']))
+        assert row.suggestions_json == staff['suggestions']
+        assert (row.provider, row.model) == ('doubao_realtime', 'mock')
+
+
+def test_advice_cache_write_failure_keeps_original_report(actors, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app.care import report_advice_cache
+
+    a, _ = actors
+    sid = call(a)
+    path = P + str(sid)
+    baseline = a.request('GET', path).json()
+    monkeypatch.setenv('APP_ENV', 'development')
+    monkeypatch.setenv('ROBOT_CARE_REPORT_ADVICE_LLM', 'true')
+    monkeypatch.setattr(report_advice_cache, 'generate_advice', lambda dto: (['模拟模型文案'], 'mock', 'mock'))
+
+    def failed_store(*args):
+        raise OperationalError('cache lock timeout', {}, None)
+
+    monkeypatch.setattr(report_advice_cache, 'store_cached', failed_store)
+    response = a.request('GET', path)
+    assert response.status_code == 200
+    assert response.json()['suggestions'] == baseline['suggestions']
 
 def test_only_latest_engine_version_contributes_to_chart():
     messages=[{'record_id':1,'occurred_at':'2026-11-23T00:00:00Z'},{'record_id':2,'occurred_at':'2026-11-23T00:01:00Z'}]
@@ -136,3 +226,101 @@ def test_asked_but_unanswered_instrument_is_listed_without_fabricating_score(act
     value=a.request('GET',P+str(sid)).json()
     assert value['combined_score']['score'] is None
     assert value['instruments'][0]['scale_id']=='PHQ-9' and value['instruments'][0]['answered']==0
+
+
+@pytest.mark.parametrize('period,count',[('three_days',2),('week',3)])
+def test_range_report_without_session_uses_all_complete_owned_conversations(actors,period,count):
+    a,b=actors
+    one=call(a,'2026-11-23');two=call(a,'2026-11-22');three=call(a,'2026-11-18')
+    call(a,'2026-11-15');call(b);call(a,is_test=False);call(a,closed=False)
+    incomplete=call(a)
+    with SessionLocal() as db:
+        db.get(RecordSession,incomplete).last_sequence_no=2;db.commit()
+    response=a.request('GET',P.rstrip('/')+f'?period={period}')
+    assert response.status_code==200,response.text
+    dto=response.json();assert dto['conversation_count']==count and dto['user_turns']==count
+    assert [p['session_id'] for p in dto['emotion_trend']['points']]==([two,one] if count==2 else [three,two,one])
+    assert dto['is_test'] is True and dto['personal_profile']
+    for key in ('combined_score','instruments','emotion_trend','signals','summary_sections','suggestions','qr_status'):
+        assert key in dto
+    assert a.request('GET',P.rstrip('/')+f'?period={period}&is_test=false').json()['conversation_count']==1
+
+
+@pytest.mark.parametrize('period',['three_days','week'])
+def test_empty_range_has_complete_dto_and_strict_query_validation(actors,period):
+    a,_=actors
+    response=a.request('GET',P.rstrip('/')+f'?period={period}')
+    assert response.status_code==200
+    dto=response.json();assert dto['conversation_count']==0 and dto['user_turns']==0
+    assert dto['emotion_trend']['points']==[] and dto['combined_score']['score'] is None
+    assert dto['instruments']==[] and not dto['support_notice']
+    for query in ('period=session','period=month','period=week&period=three_days','period=week&sid=1','period=week&is_test=invalid'):
+        assert a.request('GET',P.rstrip('/')+'?'+query).status_code==422
+
+
+def test_range_report_direct_signature_and_inclusive_boundaries(actors):
+    from app.care.template_report import read_template_range_report
+    from app.care.service import CareError
+    a,_=actors
+    start=stamp(dt(CUT)-timedelta(hours=72))
+    for label,when in [('lower',start),('upper',CUT),('outside',stamp(dt(start)-timedelta(microseconds=1)))]:
+        sid=a.create(label,started_at=when).json()['recording_session_id']
+        a.send(sid,occurred_at=when)
+        a.request('POST',f'/api/robot-records/sessions/{sid}/close',json={'ended_at':when,'last_sequence_no':1})
+    with SessionLocal() as db:
+        value=read_template_range_report(db,a.uid,'three_days',is_test=True,as_of=CUT)
+        assert value['conversation_count']==2 and value['user_turns']==2
+        with pytest.raises(CareError) as error:read_template_range_report(db,a.uid,'session')
+        assert error.value.status==422
+
+
+def test_edge_range_report_forces_non_test_flag(actors,monkeypatch):
+    a,_=actors
+    call(a);call(a,is_test=False)
+    monkeypatch.setattr('app.deployment.edge',lambda:True)
+    response=a.request('GET',P.rstrip('/')+'?period=week&is_test=true')
+    assert response.status_code==200 and response.json()['is_test'] is False
+    assert response.json()['conversation_count']==1
+
+
+@pytest.mark.parametrize('urgent',[False,True])
+@pytest.mark.parametrize('has_progress',[False,True])
+def test_empty_hint_explains_only_this_sessions_score(actors,manager,urgent,has_progress):
+    from app.voice.screening import save_result
+    user,other=actors
+    source=setup_controller();source.episode_id=uuid.uuid4().hex;source.window_end='2026-11-23'
+    save(user if has_progress else other,source,'PHQ-9',[1,0])
+    sid=call(user,texts=['我想死了。' if urgent else '今天出去走走。'])
+    if urgent:
+        trace=setup_controller();trace.stage='urgent';save_result(user.uid,sid,trace)
+    dto=user.request('GET',P+str(sid)).json()
+    assert dto['combined_score']['score'] is None and dto['instruments']==[]
+    reason='本次对话优先提供安全关怀，已暂停量表采集' if urgent else '本次对话未新增可确认的量表作答'
+    expected=(reason+'；当前账号跨会话任务已累计保存 2 项作答，切换“近三天”或“近七天”可查看累计量表评分。'
+              if has_progress else reason+'。' if urgent else None)
+    assert dto['scale_empty_hint']==expected
+    managed=manager.request('GET',f'/api/care-management/template-reports/{sid}').json()['report']
+    assert managed['scale_empty_hint']==expected and managed['source_snapshot_hash']==dto['source_snapshot_hash']
+    assert user.request('GET',P+str(call(user,is_test=False))).json()['scale_empty_hint'] is None
+    ranged=user.request('GET',P.rstrip('/')+'?period=week').json()
+    assert ranged['scale_empty_hint'] is None and ranged['combined_score']['answered']==(2 if has_progress else 0)
+
+
+
+def test_empty_hint_uses_valid_sources_without_changing_the_session_fingerprint(actors):
+    user,_=actors
+    quiet=call(user,texts=['今天出去走走。'])
+    def quiet_report():return user.request('GET',P+str(quiet)).json()
+    baseline=quiet_report()
+    source=setup_controller();source.episode_id=uuid.uuid4().hex;source.window_end='2026-11-23'
+    answered=save(user,source,'PHQ-9',[1])
+    with_progress=quiet_report()
+    assert '已累计保存 1 项' in with_progress['scale_empty_hint']
+    assert with_progress['source_snapshot_hash']==baseline['source_snapshot_hash']
+    rid=next(row['record_id'] for row in user.messages(answered).json()['items'] if row['role']=='user')
+    correction=user.request('POST',f'/api/robot-insights/messages/{rid}/corrections',json={
+        'request_id':'hint-correction','base_revision':0,'content':'我还没有回答这道题。'})
+    assert correction.status_code==201
+    corrected=quiet_report()
+    assert corrected['scale_empty_hint'] is None and corrected['combined_score']['score'] is None
+    assert corrected['source_snapshot_hash']==baseline['source_snapshot_hash']

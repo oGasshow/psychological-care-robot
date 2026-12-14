@@ -80,7 +80,7 @@ class ScreeningMonitor:
                 and self.controller.question_key is None and self.controller.pending is None):
             return
         post_session=self.controller.review_mode=='post_session'
-        if post_session and not self.controller.triggered and not self.controller.core_only:
+        if post_session and not self.controller.demo_mode and not self.controller.triggered:
             return
         early_core=self.controller.core_only and not self.controller.needs_current_safety_check
         minimum=1 if self.controller.stage=='collecting' or self.controller.demo_mode or early_core else (2 if post_session else 1 if self.history else 3)
@@ -127,6 +127,8 @@ class ScreeningMonitor:
                             await self.update_policy()
                         self.checked_count=count
                 else:
+                    if self.controller.review_mode=='post_session' and not self.controller.demo_mode and not self.controller.triggered:
+                        continue
                     result = await concern_detector.assess(data)
                     self.checked_count = count
                     self.last_error_code = None
