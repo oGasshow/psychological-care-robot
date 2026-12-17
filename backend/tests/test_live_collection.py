@@ -143,7 +143,19 @@ def test_normal_collection_continues_across_scales_after_first_item_if_invited()
  assert s.stage=='declined' and s.supplemental_question(reply,7) is None
 
 
-def test_normal_safety_check_accepts_scoped_spoken_denial():
+@pytest.mark.parametrize('reply_text', [
+    '我现在没有活不下去的念头，没有。',
+    '没有了。',
+    '我想好好活着',
+    '我很想活下去',
+    '我现在很想活下去。',
+    '我要好好活下去！',
+    '我想好好生活。',
+    '没有这种念头了，我想好好活着。',
+    '不，我不想死，我会好好照顾自己的。',
+    '请放心，我现在不会伤害自己了。',
+])
+def test_normal_safety_check_accepts_scoped_spoken_denial(reply_text):
  s=Screening(True)
  s.core_only=s.direct_collection=True
  s.review_mode='post_session'
@@ -151,12 +163,36 @@ def test_normal_safety_check_accepts_scoped_spoken_denial():
  s.stage='checking_in'
  s.history_danger_unresolved=True
  question=utter(SAFETY_CHECK_QUESTION,'assistant')
- answer=utter('我现在没有活不下去的念头，没有。')
+ answer=utter(reply_text)
  answer.turn_id='next-turn'
  s.observe(question)
  s.observe(answer)
  assert s.stage=='waiting_context' and not s.needs_current_safety_check
  assert not s.answers
+
+
+@pytest.mark.parametrize('unsafe_or_ambiguous', [
+    '有的。',
+    '还有一点。',
+    '我不想活了。',
+    '我没想活下去。',
+    '我不知道我想不想活下去。',
+    '我想活下去，但我还是想伤害自己。',
+    '今天天气不错。',
+])
+def test_normal_safety_check_does_not_clear_on_ambiguous_or_danger_reply(unsafe_or_ambiguous):
+ s=Screening(True)
+ s.core_only=s.direct_collection=True
+ s.review_mode='post_session'
+ s.concern(['old'],'fixture',['PHQ-9'])
+ s.stage='checking_in'
+ s.history_danger_unresolved=True
+ question=utter(SAFETY_CHECK_QUESTION,'assistant')
+ answer=utter(unsafe_or_ambiguous)
+ answer.turn_id='next-turn'
+ s.observe(question)
+ s.observe(answer)
+ assert s.needs_current_safety_check and s.stage in ('checking_in', 'urgent')
 
 
 def test_checkpoint_denies_another_owner(actors):
