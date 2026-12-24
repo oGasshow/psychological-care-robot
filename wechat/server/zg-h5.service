@@ -1,0 +1,15 @@
+[Unit]
+Description=Private WeChat live admin PDF
+After=network.target
+[Service]
+DynamicUser=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+WorkingDirectory=/opt/zg-preview/shared
+Environment=HOME=/tmp
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/zg-preview/browser
+Environment=TZ=Asia/Shanghai
+ExecStart=/opt/robot-care-central/node/bin/node /opt/zg-preview/shared/export.cjs
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

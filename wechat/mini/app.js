@@ -1,0 +1,1 @@
+App({globalData:require('./config')})

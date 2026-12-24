@@ -1,0 +1,6 @@
+mini/project.private.config.json
+mini/phone-local.js
+*.log
+*.pdf
+*.bin
+.env*

@@ -1,0 +1,4 @@
+@media print {
+ .template-report .pdf-panel:has(.pdf-emotion-chart), .template-report .pdf-pair:has(.pdf-qr-image) {display:inline-block!important;width:100%;vertical-align:top;break-inside:avoid!important}
+ .template-report .pdf-pair:has(.pdf-qr-image) {display:inline-grid!important}
+}
