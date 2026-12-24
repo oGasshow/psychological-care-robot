@@ -4,6 +4,26 @@
 
 [使用手册](docs/USER_MANUAL.md) · [快速开始](docs/getting-started.md) · [评估报告说明](docs/features/user-report-template.md) · [全部文档](docs/README.md)
 
+## Windows 完整运行包
+
+[打开 2026-12-22 发行页](https://github.com/oGasshow/psychological-care-robot/releases/tag/windows-portable-20261222) · [下载 PowerShell 还原脚本](https://github.com/oGasshow/psychological-care-robot/releases/download/windows-portable-20261222/restore-windows-release.ps1) · [查看脚本源码](tools/restore-windows-release.ps1)
+
+想在 Windows 64 位电脑上直接体验，请使用发行页的完整包。它包含 Python、Node.js 22、依赖、前端构建和 SEGA 推理模型。GitHub 的 Code → Download ZIP 仅含源码。模型可使用 CPU，也可在驱动兼容时使用 NVIDIA 显卡。
+
+1. 将还原脚本保存到空目录，预留至少 18 GB 空间。在此目录打开 PowerShell 并执行以下命令。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\restore-windows-release.ps1 -Download
+```
+
+2. 脚本自动下载 61 个分卷和校验清单，验证后合并为 `project01-windows-complete-20261222.zip`。断网后可重跑命令。也可手动下载所有分卷和 `windows-complete-manifest.json`，放到脚本所在目录，运行时去掉 `-Download`。
+3. 解压到新的短路径，例如 `D:\Project01`，阅读 `START-HERE.md`，双击 `Start-Project-Portable.cmd`。首次配置实时语音时输入自己的豆包语音 API Key，按回车跳过可先体验离线功能。`Check-SEGA-Portable.cmd` 可独立检查模型。
+4. 量表引导默认开启。接入已部署的服务器需单独授权，用户端用 `Configure-Edge-Portable.cmd`，管理员端用 `Configure-Reports-Portable.cmd`。交付包不含生产密码、私钥或用户数据库。
+
+**完整 ZIP 的 SHA-256**
+
+`d126fca21c681b69279d4a6f3910ed8f02c7f267c3d2e47016ccd84ce0e08803`
+
 ## 2026-12-22 版本
 
 - 语音陪伴页新增「量表评估」。点击后先自动保存，再从首题或下一道未答题继续，安全核查优先。
