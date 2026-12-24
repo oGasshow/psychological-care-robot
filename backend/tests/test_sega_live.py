@@ -12,7 +12,7 @@ def test_capture_pairs_use_completed_reply_even_if_playback_receipt_is_late():
     capture = sega_live.CallAudio('female')
     answer = Utterance('answer', 'user', 'turn_1', text='虚构回答')
     question = Utterance('question', 'assistant', 'turn_0', text='虚构问题', final=True)
-    voiced = b'\x00\x08' * 320
+    voiced = (b'\x00\x08'*40+b'\x00\xf8'*40)*4
     quiet = bytes(640)
     assert sega_live.speech_frame(voiced) and not sega_live.speech_frame(quiet)
     for require_playback in (False, True):
@@ -60,7 +60,7 @@ def test_saved_voice_does_not_start_collection_when_collection_is_disabled(actor
     assert result.status_code == 200
     monkeypatch.setattr(sega_live, 'extractor_config', lambda: 'test')
 
-    def inference(config, inputs, audio):
+    def inference(config, inputs, audio, on_inference):
         assert len(audio) == 28800 and len(inputs['pairs']) == 3
         if model_class is None:
             return {'status': 'failed'}
@@ -118,7 +118,7 @@ def test_service_endpoints_scope_and_deduplicate(actors, monkeypatch):
     end = f'{root}/sessions/{sid}'
     input_headers = {'Authorization': 'Bearer '+input_token}
     followup_headers = {'Authorization': 'Bearer '+followup_token}
-    pcm = b64encode(b'\x00\x08' * (320*15)).decode()
+    pcm = b64encode((b'\x00\x08'*40+b'\x00\xf8'*40)*60).decode()
     body = dict(user_id=owner.uid, consent=True, gender='female', sample_rate=16000, pairs=[
         dict(question_message_id=f'q{i}', answer_message_id=f'a{i}', pcm_base64=pcm) for i in range(3)])
     assert owner.client.post(end, headers=followup_headers, json=body).status_code == 401
@@ -180,7 +180,7 @@ def test_three_pairs_classification_creates_only_next_call_pending_task(actors,m
         'ended_at':'2026-10-28T01:00:00+08:00','last_sequence_no':6}).status_code==200
     monkeypatch.setattr(sega_live,'extractor_config',lambda:'fictional-config')
     monkeypatch.setattr(sega_live,'allowed_for',lambda is_test:True)
-    monkeypatch.setattr(sega_live,'infer',lambda config,inputs,audio:dict(status='succeeded',model_class=model_class,
+    monkeypatch.setattr(sega_live,'infer',lambda config,inputs,audio,on_inference:dict(status='succeeded',model_class=model_class,
         source_kind='automatic_voice_experimental',record_ids=[p['answer_id'] for p in inputs['pairs']],
         question_record_ids=[p['question_id'] for p in inputs['pairs']]))
     assert read_plan(owner.uid,False) is None
@@ -217,7 +217,7 @@ def test_sega_logit_margin_gates_weak_positive_and_preserves_trigger_origin(acto
             capture.pairs.append((q,a,b'\x00\x08'*4800))
         assert owner.request('POST',f'/api/robot-records/sessions/{sid}/close',json={
             'ended_at':'2026-10-28T01:00:00+08:00','last_sequence_no':6}).status_code==200
-        monkeypatch.setattr(sega_live,'infer',lambda config,inputs,audio:dict(status='succeeded',model_class=1,
+        monkeypatch.setattr(sega_live,'infer',lambda config,inputs,audio,on_inference:dict(status='succeeded',model_class=1,
             logits=logits,source_kind='automatic_voice_experimental',
             record_ids=[p['answer_id'] for p in inputs['pairs']],
             question_record_ids=[p['question_id'] for p in inputs['pairs']]))

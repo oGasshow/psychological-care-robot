@@ -346,6 +346,7 @@ def close_session(sid: ResourceID, body: SessionClose, uid=Depends(owner)):
         row = owned(db, sid, uid)
         if body.ended_at < row.started_at:
             raise RecordError(422, 'validation_error')
+        was_open = row.state == 'open'
         if row.state == 'closed':
             if not identical(row, body.model_dump()):
                 raise RecordError(409, 'close_conflict')
@@ -355,13 +356,21 @@ def close_session(sid: ResourceID, body: SessionClose, uid=Depends(owner)):
                 raise RecordError(409, 'close_conflict')
             row.state, row.ended_at, row.last_sequence_no = 'closed', body.ended_at, body.last_sequence_no
         result=summary(db,row)
+        gate = was_open and result['is_complete'] and row.source == 'doubao_realtime' and row.external_session_id.startswith('voice_')
+        if gate:
+            from .voice.negative_emotion import mark_closed
+            mark_closed(db, row)
     # A failed best-effort enqueue must never roll back an already committed
     # close. The persistent worker also discovers any remaining records.
     from .deployment import role
     if result['is_complete'] and role()!='central':
         try:
-            from .care.worker import Worker
-            Worker().scan(limit=25,session_id=sid)
+            if gate:
+                from .voice.negative_emotion import schedule_closed
+                schedule_closed(uid, sid, result['received_record_count'])
+            else:
+                from .care.worker import Worker
+                Worker().scan(limit=25,session_id=sid)
         except Exception as error:
             import logging
             logging.getLogger(__name__).warning('close_analysis_enqueue_deferred error_type=%s',type(error).__name__)
@@ -381,7 +390,7 @@ def delete_session(sid: ResourceID, uid=Depends(owner)):
             db.query(CollectionTrace).filter_by(session_id=sid,owner=uid).delete()
             from .voice.collection_plan import CollectionPlan
             from .voice.sega import SegaAnalysis
-            from .voice.sega_live import SegaVoiceJob
+            from .voice.sega_live import SegaVoiceJob, SegaStaging
             from .voice.after_call import AfterCallReview
             for review in db.query(AfterCallReview).filter_by(owner=uid).all():
                 if review.session_id==sid or any(ref['recording_session_id']==sid for ref in review.source_refs.values()):
@@ -390,6 +399,7 @@ def delete_session(sid: ResourceID, uid=Depends(owner)):
                 if sid in plan.payload.get('history_session_ids',[]):db.delete(plan)
             db.query(SegaAnalysis).filter_by(session_id=sid,owner=uid).delete()
             db.query(SegaVoiceJob).filter_by(session_id=sid,owner=uid).delete()
+            db.query(SegaStaging).filter_by(session_id=sid,owner=uid).delete()
             db.query(RecordMessage).filter_by(recording_session_id=sid).delete()
             for name in ('device_id', 'started_at', 'is_test', 'created_at', 'ended_at', 'last_sequence_no'):
                 setattr(row, name, None)

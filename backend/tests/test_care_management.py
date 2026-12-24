@@ -202,3 +202,23 @@ def test_manager_empty_range_is_read_only_and_audited(actors,manager):
     with SessionLocal() as db:
         assert before==[db.query(model).count() for model in (RecordSession,RecordMessage,AnalysisJob)]
         assert db.query(ManagementAudit).filter_by(action='read_template_range_report',subject_id=a.uid).count()==1
+
+
+def test_manager_open_voice_hint_is_scoped_without_exposing_the_draft(actors, manager):
+    a, b = actors
+    sid = a.create('voice_open_draft', is_test=False).json()['recording_session_id']
+    path = P + f'/users/{a.uid}'
+    assert not manager.request('GET', path).json()['has_open_voice']
+    a.send(sid, content='虚构的暂存用户发言')
+    detail = manager.request('GET', path).json()
+    assert detail['has_open_voice'] is True and detail['report_count'] == 0
+    assert detail['latest_session_id'] is None
+    assert '虚构的暂存用户发言' not in str(detail)
+    assert not manager.request('GET', path + '?is_test=true').json()['has_open_voice']
+    assert not manager.request('GET', P + f'/users/{b.uid}').json()['has_open_voice']
+    assert manager.request('GET', path + '/sessions').json()['items'] == []
+    assert manager.request('GET', P + f'/template-reports/{sid}?period=session').status_code == 409
+    a.request('POST', f'/api/robot-records/sessions/{sid}/close',
+              json={'ended_at':'2026-10-28T00:01:00Z', 'last_sequence_no':1})
+    assert not manager.request('GET', path).json()['has_open_voice']
+    assert manager.request('GET', path + '/sessions').json()['items'][0]['recording_session_id'] == sid

@@ -86,6 +86,12 @@ def restore(controller,data):
     controller.signals=list(data.get('signal_evidence',[]))
     controller.detector=data.get('detector_version')
     controller.trigger_origin=data.get('trigger_origin','context_model')
+    controller.manual_started_at=data.get('manual_started_at')
+    controller.manual_prompt_sid=data.get('manual_prompt_sid')
+    if controller.trigger_origin=='manual_button' or controller.manual_prompt_sid is not None:
+        controller.core_only=True
+        controller.detector_status='follow_up'
+    controller.observations=deepcopy(data.get('observations',[]))
     controller.stop_reason=data.get('stop_reason')
     controller.answers=deepcopy(data.get('answers',{}))
     controller.history_danger_unresolved|=data.get('history_danger_unresolved',False)
@@ -112,7 +118,7 @@ def store_plan_in_db(db,uid,is_test,controller):
         controller.target_scales=list(dict.fromkeys([*old.get('target_scales',[]),*controller.target_scales]))
         controller.signals=list(dict.fromkeys([*old.get('signal_evidence',[]),*controller.signals]))
         controller.history_danger_unresolved|=old.get('history_danger_unresolved',False)
-        if old.get('trigger_origin') and controller.trigger_origin!='sega_model':
+        if old.get('trigger_origin') and controller.trigger_origin not in ('sega_model','manual_button'):
             controller.trigger_origin=old['trigger_origin']
         if old.get('detector_version') and not controller.detector:controller.detector=old['detector_version']
         if controller.stage=='companionship':controller.stage='waiting_context'
@@ -121,17 +127,21 @@ def store_plan_in_db(db,uid,is_test,controller):
     if not controller.episode_id:controller.episode_id=uuid.uuid4().hex
     if not controller.window_end:
         controller.window_end=datetime.now(timezone(timedelta(hours=8))).date().isoformat()
-    complete=bool(controller.target_scales) and controller.stage not in ('urgent','checking_in') and all(f'{s}:{i+1}' in controller.answers for s in controller.target_scales for i in range(len(ITEMS[s])))
+    prior_complete = bool(previous and previous.payload.get('episode_id')==controller.episode_id
+                          and not previous.payload.get('needs_collection') and previous.payload.get('completed_at'))
+    complete=bool(controller.target_scales) and (prior_complete or controller.stage not in ('urgent','checking_in')) and all(f'{s}:{i+1}' in controller.answers for s in controller.target_scales for i in range(len(ITEMS[s])))
     status='complete' if complete else controller.stage
     completed_at=None
     if complete:
-        completed_at=now()
-        if previous and previous.payload.get('episode_id')==controller.episode_id and not previous.payload.get('needs_collection'):
-            completed_at=previous.payload.get('completed_at') or completed_at
+        completed_at=previous.payload['completed_at'] if prior_complete else now()
+        if not prior_complete and not controller.demo_mode:
+            from .negative_emotion import reset_after_completion
+            reset_after_completion(db,uid,is_test,completed_at)
     payload=dict(needs_collection=not complete,status=status,episode_id=controller.episode_id,
         window_end=controller.window_end,target_scales=controller.target_scales,answers=controller.answers,
         signal_evidence=controller.signals,history_danger_unresolved=controller.history_danger_unresolved or controller.stage=='urgent',
         demo_mode=controller.demo_mode,trigger_origin=controller.trigger_origin,stop_reason=controller.stop_reason,
+        manual_started_at=controller.manual_started_at,manual_prompt_sid=controller.manual_prompt_sid,
         detector_version=controller.detector,
         history_session_ids=controller.history_session_ids,observations=controller.observations,formal_assessment=False,
         completed_at=completed_at)
@@ -165,6 +175,13 @@ def prepare_sega_plan(uid,is_test):
         controller.core_only=True
         controller.review_mode=policy.review_mode
         controller.trigger_origin='sega_model'
+        # A safety-only plan can coexist with a new episode. Never clear
+        # an outstanding check-in when starting the next assessment.
+        previous=db.get(CollectionPlan,key(uid,is_test))
+        if previous and previous.owner==uid:
+            controller.history_danger_unresolved=bool(previous.payload.get('history_danger_unresolved'))
+        controller.episode_id=uuid.uuid4().hex
+        controller.answers={}
         messages=db.query(RecordMessage).filter_by(recording_session_id=source.id,role='user',text_status='completed').all()
         controller.concern([row.external_message_id for row in messages],'sega-followup-v1',['PHQ-9'])
         controller.history_session_ids=[source.id]

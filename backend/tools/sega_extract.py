@@ -1,6 +1,7 @@
 """Build an experimental SEGA tensor bundle from three aligned voice turns."""
 import argparse
 import io
+import os
 import json
 import struct
 import sys
@@ -28,6 +29,8 @@ def extract(config, source, pcm, destination):
     import torch
     from transformers import AutoModel, AutoModelForSequenceClassification, AutoModelForSeq2SeqLM, AutoTokenizer
 
+    torch.set_num_threads(int(os.getenv('ROBOT_CARE_SEGA_THREADS', '2')))
+
     def load(name, factory):
         local = Path(config[name]).resolve(strict=True)
         if not local.is_dir():
@@ -48,7 +51,6 @@ def extract(config, source, pcm, destination):
     if set(label_ids) != set(EMOTIONS):
         raise ValueError('unexpected_emotion_labels')
     smile = opensmile.Smile(feature_set=opensmile.FeatureSet.eGeMAPSv02, feature_level=opensmile.FeatureLevel.Functionals)
-    torch.set_num_threads(2)
 
     def embed(text, encoder, length):
         tokenizer, model = encoder

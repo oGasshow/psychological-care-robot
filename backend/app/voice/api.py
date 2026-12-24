@@ -2,30 +2,35 @@
 import asyncio
 import base64
 from contextlib import suppress
+from copy import deepcopy
 import json
 import logging
 import os
 import time
 from dataclasses import replace
+from uuid import uuid4
 from urllib.parse import urlsplit
 
+from websockets.exceptions import ConnectionClosed
 from fastapi import APIRouter, Depends, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from typing import Annotated, Literal
 from ..database import SessionLocal
-from ..robot_records import owner, RecordError
+from ..robot_records import owner, RecordError, transaction, now, close_session, SessionClose, bearer
 from . import upstream
 from .settings import settings, VoiceName, VOICE_OPTIONS
-from .recording import Recorder, directory as outbox_directory, internal_base, retry
+from .recording import Recorder, has_pending, active_snapshot, directory as outbox_directory, internal_base, retry
 from .transcripts import Transcripts, Utterance, explicit_end_request, utc_now
 from .crisis_comfort import is_explicit_crisis_text, is_crisis_context, is_provider_refusal, next_comfort_message
-from .screening import Screening, ScreeningResult, save_result, has_collected_items, recall_date
+from .screening import (CORE_OPENERS, SAFETY_CHECK_QUESTION, Screening, ScreeningResult,
+                        save_result, has_collected_items, recall_date)
 from .screening_policy import CollectionPolicy, collection_policy, collection_targets,collection_demo_enabled
 from .screening_monitor import ScreeningMonitor
 from .collection_plan import read_plan,restore,store_plan,public_plan,has_saved_answers
-from .continuity import recent_context
-from . import sega, sega_integration, sega_live
+from .continuity import recent_context, resume_instructions
+from .silence import SilenceClock
+from . import sega, sega_integration, sega_live, negative_emotion
 from . import demo_reconciliation
 from .live_checkpoint import LiveCheckpoint
 from .after_call import public_reviews, AfterCallReview,touch_live_call,end_live_call
@@ -34,6 +39,8 @@ router=APIRouter(prefix='/api/robot-voice',tags=['Doubao voice'])
 router.include_router(sega_integration.router)
 logger=logging.getLogger(__name__)
 ACTIVE=set()
+FINALIZING = {}
+STREAM_STOPS = {}
 RUNTIMES={}
 BACKGROUND_TASKS=set()
 
@@ -212,9 +219,13 @@ def sega_followup(response:Response,uid=Depends(owner)):
     return sega_live.followup(uid,test_data())
 
 @router.get('/sega/sessions/{sid}')
-def sega_session(sid:int,response:Response,uid=Depends(owner)):
+def sega_session(sid:int,response:Response,uid=Depends(owner),include_report:bool=False):
     response.headers['Cache-Control']='no-store'
-    return sega.session_status(uid,sid)
+    status = sega.session_status(uid,sid)
+    if include_report and status['phase'] != 'open':
+        from ..care.worker import report_analysis_progress
+        status.update(report_analysis_progress(uid, sid, status['progress_pct']))
+    return status
 
 @router.post('/sega/sessions/{sid}')
 async def sega_analyze(sid:int,request:Request,response:Response,uid=Depends(owner)):
@@ -226,6 +237,9 @@ class Authenticate(BaseModel):
     type:Literal['authenticate']
     token:Annotated[str,Field(min_length=10,max_length=8192)]
     device_id:Annotated[str,Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')]='browser_audio'
+    remaining_silence_seconds:Annotated[float,Field(ge=0,le=300)]|None=None
+    silence_dirty:bool|None=None
+    trigger_scale_on_ready:bool=False
     guided_screening:bool|None=None  # Accepted for older clients; not an authorization gate.
     sega_gender:Literal['female','male']|None=None  # Explicit opt-in with a self-reported model input.
     voice:VoiceName|None=None
@@ -271,6 +285,77 @@ def screening_result(sid:int,response:Response,uid=Depends(owner)):
 def test_data():
     return os.getenv('APP_ENV','production')!='production' or os.getenv('ROBOT_CARE_DEMO_DATABASE')=='true'
 
+@router.get('/session/active')
+def active_session(response: Response, uid=Depends(owner)):
+    response.headers['Cache-Control'] = 'no-store'
+    value = active_snapshot(uid, test_data(), messages=True)
+    return dict(recording_session_id=value['recording_session_id'] if value else None,
+                messages=value['messages'] if value else [], saving=uid in ACTIVE)
+
+
+def close_open_voice(uid, is_test):
+    current = active_snapshot(uid, is_test)
+    sid = current['recording_session_id'] if current else None
+    # The acknowledgement describes the committed close, not a race with
+    # the sentiment worker. The progress endpoint reports the live result.
+    with transaction() as db:
+        table = negative_emotion.NegativeEmotionState
+        count = db.query(table.negative_count).filter_by(key=negative_emotion.key(uid, is_test)).scalar() or 0
+    if current:
+        if current['received_record_count'] != current['max_received_sequence_no']:
+            raise RecordError(409, 'sequence_conflict')
+        close_session(sid, SessionClose(ended_at=now(), last_sequence_no=current['max_received_sequence_no']), uid)
+    return dict(finalized=bool(current), recording_session_id=sid, sega_queued=False,
+                sega_status='awaiting_sentiment' if current else 'not_queued',
+                negative_count=count, negative_threshold=negative_emotion.THRESHOLD)
+
+
+async def _finish_login_period(uid, is_test, token, base):
+    from fastapi import HTTPException
+    from ..deployment import edge
+    stop = STREAM_STOPS.get(uid)
+    if stop:
+        stop.set()
+        # The WebSocket owns the final ASR drain, audio staging and checkpoint.
+        # Do not close under it, even when upstream takes time to acknowledge.
+        try:
+            async with asyncio.timeout(45):
+                while uid in ACTIVE:
+                    await asyncio.sleep(.05)
+        except TimeoutError:
+            raise HTTPException(503, 'voice_save_pending') from None
+    if token and base and (has_pending(uid) or not edge()):
+        recovered = await asyncio.to_thread(retry, uid, token, base)
+        if recovered.get('pending'):
+            raise HTTPException(503, 'voice_save_pending')
+    if has_pending(uid):
+        raise HTTPException(503, 'voice_save_pending')
+    return await asyncio.to_thread(close_open_voice, uid, is_test)
+
+
+async def finalize_period(uid, token=None, base=None):
+    # Concurrent end-conversation/logout requests share one drain, close and enqueue.
+    task = FINALIZING.get(uid)
+    if task is None or task.done():
+        task = asyncio.create_task(_finish_login_period(uid, test_data(), token, base))
+        FINALIZING[uid] = task
+        def release(completed):
+            if FINALIZING.get(uid) is completed:
+                FINALIZING.pop(uid, None)
+        task.add_done_callback(release)
+    return await asyncio.shield(task)
+
+
+@router.post('/session/finalize')
+async def finalize_session(request: Request, response: Response, credentials=Depends(bearer)):
+    if not credentials:
+        raise RecordError(401, 'authentication_required')
+    token = credentials.credentials
+    uid = await asyncio.to_thread(authenticate_token, token)
+    response.headers['Cache-Control'] = 'no-store'
+    return await finalize_period(uid, token, internal_base(request.scope))
+
+
 @router.get('/config')
 def config(response:Response,uid=Depends(owner)):
     response.headers['Cache-Control']='no-store'
@@ -288,6 +373,7 @@ def config(response:Response,uid=Depends(owner)):
         policy=collection_policy();conditional_enabled=policy.enabled;review_mode=policy.review_mode;demo_mode=policy.demo_mode
     except (ValueError,TypeError):conditional_enabled,review_mode,demo_mode=False,'post_session',False
     return dict(enabled=enabled,input_rate=16000,output_rate=24000,frame_bytes=640,
+                silence_seconds=sega_live.silence_seconds(),vad_rms=sega_live.vad_threshold(),
                 session_seconds=limit,is_test=test_data(),protocol='voice-bridge-v1',
                 voices=VOICE_OPTIONS,default_voice=default_voice,default_speed=default_speed,
                 conditional_collection_enabled=conditional_enabled,
@@ -327,6 +413,31 @@ def origin_allowed(ws):
     return parsed.scheme in ('http','https') and (origin in allowed or parsed.hostname==host or
         parsed.hostname in ('localhost','127.0.0.1','::1') and host in ('localhost','127.0.0.1','::1'))
 
+def continue_open_plan(controller, sid, plan):
+    # The conversation already supplied the context. Only a task originating
+    # from THIS session can skip the new-call warm-up. Never override safety.
+    if (controller.normal_live and controller.manual_prompt_sid==sid and controller.has_open_phq()
+            and controller.stage in ('waiting_context','checking_in')):
+        controller.request_manual_scale(sid,(),utc_now())
+        return
+    if (controller.normal_live and controller.triggered and controller.trigger_origin in ('sega_model','manual_button')
+            and controller.stage=='waiting_context' and not controller.needs_current_safety_check
+            and plan and sid in plan.get('history_session_ids',[]) and not controller.end_after_response):
+        if sid not in controller.history_session_ids:controller.history_session_ids.append(sid)
+        controller.start_collection()
+        controller.care_background='这是刚才对话的延续，不再问候。等用户开口后先回应当下感受，节奏自然时再温和了解一个方向。'
+        controller.version += 1
+
+
+def checkpoint_plan(uid, is_test):
+    from .collection_plan import prepare_sega_plan
+    from .care_status import profile, instructions
+    # The job result commits just before the worker publishes the plan. This
+    # idempotent recheck closes that race, including a reconnect during 100%.
+    prepare_sega_plan(uid, is_test)
+    return read_plan(uid, is_test), instructions(profile(uid, is_test))
+
+
 @router.websocket('/live')
 async def live(ws:WebSocket):
     from ..deployment import role
@@ -336,9 +447,32 @@ async def live(ws:WebSocket):
     if not origin_allowed(ws):
         await ws.close(code=4403);return
     await ws.accept()
-    uid=None;reserved=False;recorder=None;state=Transcripts();client_closed=False;controller=Screening()
-    session_end_code='normal';review_lease=False;checkpoint=None;sega_audio=None;analyze_on_close=False
+    uid=None;reserved=False;recorder=None;state=Transcripts(uuid4().hex);client_closed=False;controller=Screening()
+    session_end_code='normal';review_lease=False;checkpoint=None;sega_audio=None
     suppressed_turns=set();held_replies=set();safety_tasks=set()
+    staged_pairs=()
+    reconnect_required=False
+    saved_gate_revision=None
+    silence=None
+    async def save_stream_data(result, snapshot, clips):
+        nonlocal staged_pairs
+        if clips and clips.pairs:
+            keys=tuple(answer for _,answer,_ in clips.pairs)
+            if keys!=staged_pairs:
+                from .recording import save_audio_or_defer
+                await asyncio.to_thread(save_audio_or_defer,uid,recorder.external,result,clips)
+                if result['type']=='records.saved':staged_pairs=keys
+        if result['type']!='records.saved':return
+        sid=result['recording_session_id']
+        if snapshot.enabled:
+            from .collection_sources import attach_sources
+            await asyncio.to_thread(attach_sources,uid,sid,snapshot,context['references'])
+            if sid not in snapshot.history_session_ids:snapshot.history_session_ids.append(sid)
+            if snapshot.version!=controller.version:return
+            await asyncio.to_thread(store_plan,uid,test_data(),snapshot)
+        if snapshot.enabled or snapshot.stage=='urgent':
+            await asyncio.to_thread(save_result,uid,sid,snapshot)
+
     async def emit(value):
         nonlocal client_closed
         if client_closed:return
@@ -371,9 +505,11 @@ async def live(ws:WebSocket):
             if not await asyncio.to_thread(ready):
                 await emit(dict(type='error',code='emergency_contact_required',message='开始对话前请先补全紧急联系人。'))
                 return
-        if uid in ACTIVE:
-            await emit(dict(type='error',code='voice_session_active',message='已有语音会话正在进行，请先结束另一处会话。'));return
+        if uid in ACTIVE or uid in FINALIZING:
+            await emit(dict(type='error',code='voice_session_active',message='上一段语音正在保存或仍有连接，请稍后再开始。'));return
         ACTIVE.add(uid);reserved=True
+        finishing=asyncio.Event()
+        STREAM_STOPS[uid]=finishing
         cfg=settings()
         if auth.voice is not None:cfg=replace(cfg,voice=auth.voice)
         if auth.speed is not None:cfg=replace(cfg,speed=auth.speed)
@@ -385,16 +521,14 @@ async def live(ws:WebSocket):
         startup_started=time.monotonic()
         base=internal_base(ws.scope)
         await emit(dict(type='status',state='connecting',message='正在连接豆包语音…'))
+        # Pending speech always has priority over allocating new sequence numbers.
+        if has_pending(uid) or (controller.enabled and await asyncio.to_thread(has_saved_answers,uid,test_data())):
+            recovery = await asyncio.to_thread(retry,uid,auth.token,base)
+            if recovery.get('pending'):
+                await emit(dict(type='error',code='record_recovery_pending',
+                    message='上次语音仍在保存，请稍后重试，已采集进度会保留。'))
+                return
         if controller.enabled:
-            # Confirmed answers may still refer to a previous call's outbox.
-            # Recover those sources before read_plan validates and store_plan
-            # persists the resumed task. Calls with no answers keep fast startup.
-            if await asyncio.to_thread(has_saved_answers,uid,test_data()):
-                recovery=await asyncio.to_thread(retry,uid,auth.token,base)
-                if recovery.get('pending'):
-                    await emit(dict(type='error',code='record_recovery_pending',
-                        message='上次对话的原话仍待保存，请先重试保存后再继续，已采集进度会保留。'))
-                    return
             from .collection_plan import prepare_sega_plan
             await asyncio.to_thread(prepare_sega_plan,uid,test_data())
             plan=await asyncio.to_thread(read_plan,uid,test_data())
@@ -403,6 +537,7 @@ async def live(ws:WebSocket):
             controller.inherit(context)
             restore(controller,plan)
             if (controller.core_only and controller.triggered and not controller.answers
+                    and controller.trigger_origin!='manual_button' and controller.manual_prompt_sid is None
                     and controller.stage in ('waiting_context','checking_in')):
                 controller.window_end=recall_date(utc_now())
         else:context={'turns':[],'references':{}}
@@ -410,6 +545,13 @@ async def live(ws:WebSocket):
             from .care_status import profile,instructions as care_instructions
             care=await asyncio.to_thread(profile,uid,test_data())
             controller.care_background=care_instructions(care)
+        previous=await asyncio.to_thread(active_snapshot,uid,test_data(),messages=True)
+        if previous:
+            if controller.enabled:continue_open_plan(controller,previous['recording_session_id'],plan)
+            controller.background+=resume_instructions(previous)
+            history=previous['messages']
+            if sega_audio and history and history[-1]['role']=='assistant' and history[-1]['final'] and not history[-1]['interrupted']:
+                sega_audio.previous_question=history[-1]['message_id']
         async with upstream.connection(cfg,instructions=controller.instructions()) as (remote,created):
             await remote.send(json.dumps({'type':'input_audio_mute.commit'}))
             recorder=await asyncio.to_thread(Recorder,uid,auth.token,base,is_test=test_data(),device_id=auth.device_id)
@@ -425,8 +567,16 @@ async def live(ws:WebSocket):
             transport=dict(audio_frames=0,remote_events=0,last_remote_event=None,last_client_command=None,
                            capture_gap_count=0,last_remote_event_at=None,last_final_role=None,last_final_at=None)
             controller.transport_diagnostics=transport
-            last_frame=last_activity=time.monotonic();mic_enabled=False
-            silence_limit=sega_live.silence_seconds()
+            last_frame=time.monotonic();mic_enabled=False
+            explicitly_muted=False
+            silence=SilenceClock(sega_live.silence_seconds(),
+                remaining=auth.remaining_silence_seconds if previous else None,
+                dirty=(auth.silence_dirty is not False) if previous else True)
+            vad=sega_live.VoiceGate()
+            save_requested=asyncio.Event()
+            manual_scale_requested=False
+            autosaving=False
+            saving_task=None
             RUNTIMES[uid]=dict(session_id=recorder.external,queue=queue,controller=controller,transcripts=state,
                                sent_policy_version=None,applied_policy_version=None)
             policy_update_lock=asyncio.Lock()
@@ -482,21 +632,37 @@ async def live(ws:WebSocket):
                             'text':'你好呀，我回来了，我们继续吧。'},ensure_ascii=False))
                 except (WebSocketDisconnect,upstream.VoiceServiceError):
                     return
+            async def speak_manual_question():
+                if finishing.is_set() or client_closed:return
+                if controller.needs_current_safety_check and controller.stage=='checking_in':
+                    text=SAFETY_CHECK_QUESTION
+                elif controller.stage=='collecting' and (item:=controller.current()):
+                    text=CORE_OPENERS[item[:2]]
+                else:return
+                # A resumed socket may have no responses. Never reuse a provider
+                # response ID or recursively concatenate previous scripted keys.
+                anchor=Utterance('manual','assistant',f'turn_{state.turn}')
+                state.queue_speech(text,anchor,prefix=f'manual_scale_{uuid4().hex}_')
+                await remote.send(json.dumps({'type':'speech_text_buffer.commit','text':text},ensure_ascii=False))
+
             if controller.enabled:await update_policy()
             transport['session_ready_ms']=round((time.monotonic()-startup_started)*1000)
             logger.info('voice_session_ready latency_ms=%s',transport['session_ready_ms'])
             await emit(dict(type='session.ready',session_id=recorder.external,input_rate=16000,output_rate=24000,
+                            resumed=bool(previous),recording_session_id=previous['recording_session_id'] if previous else getattr(recorder,'sid',None),
                             is_test=test_data(),protocol='voice-bridge-v1'))
             # Scan and retry older outboxes in the background. Exclude the live
             # session database so recovery can never close the current call.
             if getattr(recorder,'persistent_local',True):
                 schedule_outbox_retry(uid,auth.token,base,recorder.box.path)
-            greeting=Utterance('greeting','assistant','turn_0',text=upstream.GREETING,final=True,occurred_at=utc_now())
-            state.responses['greeting']=greeting;state.active_response='greeting'
-            if sega_audio:sega_audio.played.add(greeting.message_id)
-            await persist(greeting);await emit(greeting.public(True))
-            await remote.send(json.dumps({'type':'speech_text_buffer.commit','text':upstream.GREETING},ensure_ascii=False))
-            finishing=asyncio.Event()
+            if previous and not auth.trigger_scale_on_ready and controller.manual_prompt_sid==previous['recording_session_id']:
+                await speak_manual_question()
+            if not previous:
+                greeting=Utterance('greeting','assistant','turn_0',text=upstream.GREETING,final=True,occurred_at=utc_now(),stream_id=state.stream_id)
+                state.responses['greeting']=greeting;state.active_response='greeting'
+                if sega_audio:sega_audio.played.add(greeting.message_id)
+                await persist(greeting);await emit(greeting.public(True))
+                await remote.send(json.dumps({'type':'speech_text_buffer.commit','text':upstream.GREETING},ensure_ascii=False))
             pending_comfort={}
             async def interrupt(reason):
                 entries=state.interrupt()
@@ -517,7 +683,7 @@ async def live(ws:WebSocket):
                 if entries:
                     await remote.send(json.dumps({'type':'response.cancel'}))
             async def receive_remote():
-                nonlocal last_activity, session_end_code, analyze_on_close
+                nonlocal session_end_code
                 closing_response=None
                 closing_announced=False
                 supplemented_turn=None
@@ -598,14 +764,18 @@ async def live(ws:WebSocket):
                         if not reply.interrupted:await deliver_reply(event,reply,public)
 
                 async def deliver_reply(event,entry,public):
-                    nonlocal closing_response,closing_announced,supplemented_turn,last_activity
+                    nonlocal closing_response,closing_announced,supplemented_turn
                     kind=event['type']
                     if public:
+                        if public.get('text','').strip():silence.activity()
                         if public['type']=='transcript.final':
                             transport['last_final_role']=entry.role
                             transport['last_final_at']=time.monotonic()
                             await persist(entry)
                             version=controller.version;controller.observe(entry)
+                            if entry.key.startswith('manual_scale_') and not entry.interrupted:
+                                controller.manual_prompt_sid=None
+                                controller.version+=1
                             monitor.observe(entry)
                             if version!=controller.version:await update_policy()
                         await emit(public)
@@ -615,7 +785,7 @@ async def live(ws:WebSocket):
                         encoded=event.get('delta','')
                         pcm=base64.b64decode(encoded,validate=True)
                         if len(pcm)%2 or len(pcm)>256000:raise ValueError('invalid_provider_audio')
-                        last_activity=time.monotonic()
+                        if pcm:silence.activity()
                         await emit(dict(type='audio.delta',message_id=entry.message_id,audio=encoded,rate=24000))
                         entry.audio_sent=bool(pcm) or entry.audio_sent
                     elif kind=='response.output_audio.done' and entry and not entry.interrupted:
@@ -659,20 +829,20 @@ async def live(ws:WebSocket):
                             continue  # Silence in the next listening slot.
                     previous_response=state.active_response
                     entry,public=state.apply(event)
+                    if public and entry and entry.role=='user' and public.get('text','').strip():
+                        silence.activity()
                     if (public and entry.role=='user' and entry.text.strip() and state.safety_reply
                             and kind in ('conversation.item.input_audio_transcription.delta',
                                          'conversation.item.input_audio_transcription.completed')
                             and entry.turn_id!=state.safety_reply.turn_id and entry.key==state.active_user):
                         await user_started_speaking()
                     if entry and kind=='conversation.item.input_audio_transcription.started':
-                        last_activity=time.monotonic()
                         if sega_audio:sega_audio.start(entry)
                     if sega_audio and entry and kind=='conversation.item.input_audio_transcription.failed':
                         sega_audio.reset()
                     end_requested = bool(public and public['type']=='transcript.final'
                                          and entry.role=='user' and explicit_end_request(entry.text))
                     if entry and kind=='conversation.item.input_audio_transcription.completed' and entry.final:
-                        last_activity=time.monotonic()
                         if sega_audio and public and not end_requested:sega_audio.finish_turn(entry,state.responses)
                     if public and entry.role=='user':
                         if public['type']=='transcript.final':
@@ -683,7 +853,6 @@ async def live(ws:WebSocket):
                                 await persist(entry)
                             if end_requested:
                                 session_end_code='user_voice_finish'
-                                analyze_on_close=True
                                 await emit(public)
                                 await emit(dict(type='playback.clear',reason='user_voice_finish'))
                                 await emit(dict(type='dialogue.finished'))
@@ -756,7 +925,7 @@ async def live(ws:WebSocket):
                             await send_comfort(user.turn_id)
                     elif kind=='session.closed':break
             async def receive_client():
-                nonlocal client_closed,last_frame,last_activity,mic_enabled,analyze_on_close
+                nonlocal client_closed,last_frame,mic_enabled,explicitly_muted,manual_scale_requested
                 while True:
                     packet=await ws.receive()
                     if packet['type']=='websocket.disconnect':
@@ -766,13 +935,14 @@ async def live(ws:WebSocket):
                         if session_end_code=='user_voice_finish':continue
                         pcm=packet['bytes']
                         if len(pcm)!=640:raise ValueError('invalid_audio_frame')
+                        if autosaving or explicitly_muted:continue
                         if not mic_enabled:
                             await remote.send(json.dumps({'type':'input_audio_unmute.commit'}));mic_enabled=True
-                            last_activity=time.monotonic()
+                            silence.unmute()
                         last_frame=time.monotonic();transport['audio_frames']+=1
-                        spoken=sega_live.speech_frame(pcm)
-                        if spoken:last_activity=last_frame
-                        if sega_audio:sega_audio.append(pcm,spoken)
+                        candidate,spoken=vad.observe(pcm)
+                        if spoken:silence.activity()
+                        if sega_audio:sega_audio.append(pcm,candidate)
                         await remote.send(json.dumps({'type':'input_audio_buffer.append','audio':base64.b64encode(pcm).decode('ascii')}))
                         continue
                     text=packet.get('text','')
@@ -782,7 +952,6 @@ async def live(ws:WebSocket):
                     kind=command.get('type')
                     transport['last_client_command']=kind
                     if kind=='finish':
-                        analyze_on_close=True
                         finishing.set();return
                     if kind=='screening.action':
                         action=command.get('action')
@@ -793,44 +962,224 @@ async def live(ws:WebSocket):
                         controller.action(action)
                         await update_policy();continue
                     if kind=='interrupt':await interrupt('manual')
+                    elif kind=='trigger_scale':
+                        if autosaving or finishing.is_set() or manual_scale_requested:continue
+                        if not controller.enabled or controller.demo_mode:
+                            await emit(dict(type='records.error',in_place=True,manual_scale=True,
+                                            message='当前模式未启用 PHQ-9 采集。'))
+                            continue
+                        manual_scale_requested=True
+                        save_requested.set()
+                    elif kind=='checkpoint':
+                        if not autosaving:save_requested.set()
                     elif kind in ('mute','unmute'):
-                        mic_enabled=kind=='unmute';last_frame=time.monotonic()
-                        last_activity=last_frame
-                        if sega_audio and not mic_enabled:sega_audio.reset()
-                        await remote.send(json.dumps({'type':'input_audio_mute.commit' if kind=='mute' else 'input_audio_unmute.commit'}))
+                        requested=kind=='unmute'
+                        explicitly_muted=not requested
+                        if requested==mic_enabled:continue
+                        mic_enabled=requested;last_frame=time.monotonic()
+                        if mic_enabled:silence.unmute()
+                        else:
+                            silence.mute()
+                            vad.window.clear()
+                        if not autosaving:
+                            await remote.send(json.dumps({'type':'input_audio_mute.commit' if kind=='mute' else 'input_audio_unmute.commit'}))
                     elif kind=='commit':await remote.send(json.dumps({'type':'input_audio_buffer.commit'}))
                     elif kind=='playback':
                         # Client scheduling is visible live. Saved immutable text
                         # remains unknown unless interruption was already known.
                         if command.get('state') in ('playing','completed','interrupted'):
                             message_id=str(command.get('message_id',''))[:100]
-                            last_activity=time.monotonic()
+                            if mic_enabled and command['state'] in ('playing','completed'):silence.activity()
                             if sega_audio and command['state']=='completed' and any(
                                     reply.message_id==message_id and reply.done and not reply.interrupted
                                     for reply in state.responses.values()):
                                 sega_audio.played.add(message_id)
                             await emit(dict(type='playback.status',state=command['state'],message_id=message_id))
-                    elif kind not in ('interrupt','mute','unmute','commit'):
+                    elif kind not in ('interrupt','mute','unmute','commit','trigger_scale'):
                         raise ValueError('unsupported_voice_command')
+            def gate_allowed():
+                return (controller.enabled and not controller.demo_mode and not controller.triggered
+                        and controller.stage=='companionship' and not controller.needs_current_safety_check
+                        and not controller.end_after_response)
+
+            async def checkpoint_analysis(sid):
+                nonlocal staged_pairs
+                # Keep the browser informed if the final sentiment calls are slow.
+                check=asyncio.create_task(asyncio.to_thread(negative_emotion.evaluate_checkpoint_gate,uid,sid))
+                completed,_=await asyncio.wait([check],timeout=.6)
+                if not completed:
+                    await emit(dict(type='save.progress',percent=75,message='正在核对情绪记录…'))
+                outcome=await check
+                if outcome not in ('pending','running','awaiting_sentiment'):
+                    return None
+                await emit(dict(type='save.progress',percent=15,message='对话已保存，正在核对情绪记录'))
+                last_phase='awaiting_sentiment'
+                fallback=None
+                touch=time.monotonic()
+                pending_since=touch
+                deadline=touch+35*60
+                while not finishing.is_set() and time.monotonic()<deadline:
+                    info=await asyncio.to_thread(sega.session_status,uid,sid)
+                    status=info['automatic_status']
+                    if status not in ('awaiting_sentiment','pending','running'):
+                        if status in ('succeeded','failed','expired','source_changed') and sega_audio:
+                            # Do not stage consumed audio again on close or reconnect.
+                            sega_audio.pairs.clear()
+                            staged_pairs=()
+                        if status=='succeeded' and gate_allowed():
+                            plan,background=await asyncio.to_thread(checkpoint_plan,uid,test_data())
+                            if plan and plan.get('needs_collection') and gate_allowed():
+                                restore(controller,plan)
+                                controller.care_background=background
+                                controller.version+=1
+                                continue_open_plan(controller,sid,plan)
+                                monitor.started_with_task=controller.triggered
+                                if not receiver.done():
+                                    await update_policy()
+                        return info['phase_message']
+                    # With a dedicated worker the lease is normally held by
+                    # the first poll. A standalone bridge can claim only its own job.
+                    if status=='pending' and time.monotonic()-pending_since>=2 and fallback is None:
+                        fallback=asyncio.create_task(asyncio.to_thread(sega_live.step,session_id=sid))
+                        BACKGROUND_TASKS.add(fallback)
+                        fallback.add_done_callback(BACKGROUND_TASKS.discard)
+                    if fallback and fallback.done():
+                        fallback.result()
+                        fallback=None
+                        pending_since=time.monotonic()
+                    if info['phase']!=last_phase:
+                        last_phase=info['phase']
+                        await emit(dict(type='save.progress',percent=info['progress_pct'],message=info['phase_message']))
+                    if review_lease and time.monotonic()-touch>=10:
+                        await asyncio.to_thread(touch_live_call,uid,test_data(),recorder.external)
+                        touch=time.monotonic()
+                    await asyncio.sleep(.35)
+                return '分析仍在后台进行，对话已保存'
+
+            async def autosave(reason, *, trigger_scale=False):
+                nonlocal autosaving,last_frame,reconnect_required,saved_gate_revision,mic_enabled,explicitly_muted
+                revision=silence.revision
+                start=time.monotonic()
+                try:
+                    await emit(dict(type='status',state=reason,in_place=True,message='正在自动保存对话记录…'))
+                    if trigger_scale:
+                        explicitly_muted=False
+                        mic_enabled=True
+                        silence.unmute()
+                    if mic_enabled:
+                        try:
+                            await remote.send(json.dumps({'type':'input_audio_mute.commit'}))
+                            if trigger_scale:
+                                # The greeting or a scheduled safety reply can still
+                                # be in flight before the first browser audio frame.
+                                await interrupt('manual')
+                        except (ConnectionClosed,upstream.VoiceServiceError,OSError):
+                            reconnect_required=True
+                    await asyncio.sleep(.12)
+                    await emit(dict(type='save.progress',percent=20,message='整理本段语音'))
+                    await asyncio.sleep(.3)
+                    await emit(dict(type='save.progress',percent=65,message='同步对话记录'))
+                    result=await asyncio.to_thread(recorder.sync_partial,3.5)
+                    activate=trigger_scale and result['type']=='records.saved' and not finishing.is_set()
+                    if activate:
+                        await emit(dict(type='save.progress',percent=85,message='正在准备量表问答…'))
+                    async with policy_update_lock:
+                        if activate:
+                            if not controller.has_open_phq() and controller.stage not in ('complete','declined'):
+                                saved=await asyncio.to_thread(read_plan,uid,test_data())
+                                if (saved and saved['needs_collection'] and 'PHQ-9' in saved['target_scales']
+                                        and saved['status'] not in ('complete','declined') and not controller.has_open_phq()
+                                        and controller.stage not in ('complete','declined')):
+                                    if controller.stage=='urgent':
+                                        controller.history_danger_unresolved=True
+                                        controller.current_safety_discussed=False
+                                    restore(controller,saved)
+                            user_ids=[m['message_id'] for m in (previous or {}).get('messages',[])
+                                      if m['role']=='user' and m['final']]
+                            user_ids.extend(u.message_id for u in state.users.values() if u.final and u.text.strip())
+                            controller.request_manual_scale(result['recording_session_id'],user_ids,utc_now())
+                            monitor.started_with_task=True
+                        await save_stream_data(result,deepcopy(controller),deepcopy(sega_audio))
+                    message='自动保存完成'
+                    if activate:
+                        message='自动保存完成，开始推送量表'
+                        if not receiver.done() and not reconnect_required:
+                            try:await update_policy()
+                            except (ConnectionClosed,upstream.VoiceServiceError,OSError):
+                                reconnect_required=True
+                    elif not trigger_scale and result['type']=='records.saved' and gate_allowed():
+                        try:
+                            message=await checkpoint_analysis(result['recording_session_id']) or message
+                            saved_gate_revision=revision
+                        except (ConnectionClosed,upstream.VoiceServiceError,OSError):
+                            reconnect_required=True
+                        except Exception as exc:
+                            logger.warning('voice_open_gate_deferred error_type=%s',type(exc).__name__)
+                            message='对话已保存，分析稍后继续'
+                    await asyncio.sleep(max(0,.95-(time.monotonic()-start)))
+                    if receiver.done() or deadline.done():
+                        reconnect_required=True
+                    if mic_enabled and not finishing.is_set() and not reconnect_required:
+                        try:await remote.send(json.dumps({'type':'input_audio_unmute.commit'}))
+                        except (ConnectionClosed,upstream.VoiceServiceError,OSError):
+                            reconnect_required=True
+                    if receiver.done():reconnect_required=True
+                    if result['type']=='records.saved':
+                        silence.saved(revision)
+                        if reconnect_required and not trigger_scale:message='分析完成，正在恢复语音连接…'
+                        await emit(dict(type='save.progress',percent=100,message=message))
+                    else:
+                        silence.mute()
+                        silence.elapsed=0
+                        if mic_enabled:silence.unmute()
+                    receipt={**result,'in_place':True,'dirty':silence.dirty,'reconnect':reconnect_required}
+                    if trigger_scale:receipt['manual_scale']=True
+                    await emit(receipt)
+                    if activate and not reconnect_required:
+                        try:await speak_manual_question()
+                        except (ConnectionClosed,upstream.VoiceServiceError,OSError):
+                            reconnect_required=True
+                            await emit({**receipt,'reconnect':True})
+                    if reconnect_required:finishing.set()
+                except Exception as exc:
+                    logger.warning('voice_checkpoint_deferred error_type=%s',type(exc).__name__)
+                    silence.mute()
+                    silence.elapsed=0
+                    if mic_enabled:
+                        silence.unmute()
+                        with suppress(Exception):await remote.send(json.dumps({'type':'input_audio_unmute.commit'}))
+                    await emit(dict(type='records.pending',in_place=True,message='自动保存尚未确认，请稍后重试。'))
+                finally:
+                    vad.window.clear()
+                    last_frame=time.monotonic()
+                    autosaving=False
+
             async def capture_guard():
-                nonlocal mic_enabled,session_end_code,analyze_on_close
+                nonlocal mic_enabled,session_end_code,saving_task,manual_scale_requested,autosaving
                 lease_touch=time.monotonic()
                 while True:
-                    await asyncio.sleep(2)
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(save_requested.wait(),.2)
                     if review_lease and time.monotonic()-lease_touch>10:
                         await asyncio.to_thread(touch_live_call,uid,test_data(),recorder.external)
                         lease_touch=time.monotonic()
-                    if mic_enabled and time.monotonic()-last_frame>6:
+                    if mic_enabled and not manual_scale_requested and not finishing.is_set() and time.monotonic()-last_frame>6:
                         await remote.send(json.dumps({'type':'input_audio_mute.commit'}));mic_enabled=False
                         if sega_audio:sega_audio.reset()
                         transport['capture_gap_count']=transport.get('capture_gap_count',0)+1
-                        await emit(dict(type='status',state='capture_paused',message='收音数据暂时中断，已暂停上行；恢复收音后继续，或重新连接。'))
-                    elif mic_enabled and not finishing.is_set() and time.monotonic()-last_activity>=silence_limit:
-                        session_end_code='silence_timeout'
-                        analyze_on_close=True
+                        session_end_code='capture_gap'
                         finishing.set()
-                        await emit(dict(type='status',state='silence_timeout',message='一段时间没有听到说话，本次对话已结束，正在保存记录。'))
+                        await emit(dict(type='status',state='saving',message='收音中断，正在自动保存对话记录…'))
                         return
+                    elif not finishing.is_set() and (save_requested.is_set() or silence.due()):
+                        reason='checkpoint' if save_requested.is_set() else 'silence_timeout'
+                        trigger_scale=manual_scale_requested
+                        if trigger_scale:reason='manual_scale_trigger'
+                        manual_scale_requested=False
+                        save_requested.clear()
+                        autosaving=True
+                        saving_task=asyncio.create_task(autosave(reason,trigger_scale=trigger_scale))
+                        await asyncio.shield(saving_task)
             receiver=asyncio.create_task(receive_remote())
             client=asyncio.create_task(receive_client())
             deadline=asyncio.create_task(asyncio.sleep(cfg.session_seconds))
@@ -841,10 +1190,19 @@ async def live(ws:WebSocket):
             tasks=(receiver,client,deadline,control,detector,guard,finish_signal)
             try:
                 done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+                if saving_task and not saving_task.done() and (receiver in done or deadline in done):
+                    # An idle upstream is disposable. Keep the client and the
+                    # checkpoint alive until the browser gets the reconnect receipt.
+                    reconnect_required=True
+                    await asyncio.shield(saving_task)
                 for task in done:
+                    if task is receiver and reconnect_required:continue
                     if task is not deadline and not task.cancelled() and task.exception():raise task.exception()
-                if deadline in done:await emit(dict(type='status',state='time_limit',message='本次语音已到时限，正在保存记录。'))
-                if not receiver.done():
+                if not reconnect_required and deadline in done:
+                    await emit(dict(type='status',state='time_limit',message='已到单次语音连接时限，正在暂存对话。'))
+                elif not reconnect_required and finishing.is_set() and not client_closed:
+                    await emit(dict(type='status',state='saving',message='正在自动保存对话记录…'))
+                if not receiver.done() and not reconnect_required:
                     if state.active_user and not state.users[state.active_user].final:
                         await remote.send(json.dumps({'type':'input_audio_buffer.commit'}))
                     await remote.send(json.dumps({'type':'input_audio_mute.commit'}))
@@ -855,6 +1213,8 @@ async def live(ws:WebSocket):
             finally:
                 for task in (*tasks,*review_tasks,*safety_tasks):task.cancel()
                 await asyncio.gather(*tasks,*review_tasks,*safety_tasks,return_exceptions=True)
+                if saving_task:
+                    await asyncio.gather(saving_task,return_exceptions=True)
                 if checkpoint_uploads:
                     await asyncio.gather(*checkpoint_uploads,return_exceptions=True)
     except RecordError:
@@ -875,7 +1235,7 @@ async def live(ws:WebSocket):
     finally:
         transport=controller.transport_diagnostics
         command=transport.get('last_client_command')
-        if command not in ('finish','screening.action','interrupt','mute','unmute','commit','playback'):
+        if command not in ('finish','checkpoint','trigger_scale','screening.action','interrupt','mute','unmute','commit','playback'):
             command=None
         logger.info('voice_session_closed outcome=%s stage=%s audio_frames=%s remote_events=%s '
                     'last_remote_event=%s capture_gap_count=%s last_client_command=%s detector_error=%s',
@@ -899,21 +1259,19 @@ async def live(ws:WebSocket):
                         for entry in state.unfinished():
                             if entry.role=='assistant':entry.interrupted=not entry.done
                             await persist(entry)
-                        result=await asyncio.to_thread(recorder.finish)
-                        if (sega_audio and result['type']=='records.saved'
-                                and session_end_code in ('normal','silence_timeout','user_voice_finish','timeout_or_disconnect')):
-                            try:await asyncio.to_thread(sega_live.enqueue,uid,result['recording_session_id'],sega_audio)
-                            except Exception:logger.warning('sega_voice_enqueue_failed')
-                        if controller.enabled and result['type']=='records.saved':
-                            from .collection_sources import attach_sources
-                            await asyncio.to_thread(attach_sources,uid,result['recording_session_id'],controller,context['references'])
-                            if result['recording_session_id'] not in controller.history_session_ids:
-                                controller.history_session_ids.append(result['recording_session_id'])
-                            await asyncio.to_thread(store_plan,uid,test_data(),controller)
-                        if result['type']=='records.saved' and (controller.enabled or controller.stage=='urgent'):
-                            try:await asyncio.to_thread(save_result,uid,result['recording_session_id'],controller)
-                            except Exception:await emit(dict(type='screening.result_failed',message='对话文字已保存，辅助采集结果未能确认保存，后续需从原话重新核实。'))
-                        final_result=result
+                        save = recorder.finish if controller.demo_mode else recorder.pause
+                        result=await asyncio.to_thread(save)
+                        try:await save_stream_data(result,controller,sega_audio)
+                        except Exception:await emit(dict(type='screening.result_failed',message='对话文字已保存，辅助采集结果未能确认保存，后续需从原话重新核实。'))
+                        if (result['type']=='records.saved' and not controller.demo_mode and controller.enabled
+                                and not controller.triggered and controller.stage=='companionship'
+                                and not controller.needs_current_safety_check and uid not in FINALIZING
+                                and not reconnect_required and silence and saved_gate_revision!=silence.revision):
+                            try:
+                                await asyncio.to_thread(negative_emotion.schedule_open_gate,uid,result['recording_session_id'])
+                            except Exception as exc:
+                                logger.warning('voice_navigation_gate_deferred error_type=%s',type(exc).__name__)
+                        if not reconnect_required:final_result=result
                     except Exception:
                         await emit(dict(type='records.error',pending=None,message='部分文字未能确认保存，请保留本页内容并联系项目维护人员。'))
             finally:
@@ -925,7 +1283,10 @@ async def live(ws:WebSocket):
                 finally:
                     # Cancellation during final storage or lease cleanup must never
                     # leave the account permanently marked as an active call.
-                    if reserved:ACTIVE.discard(uid);RUNTIMES.pop(uid,None)
+                    if reserved:
+                        ACTIVE.discard(uid)
+                        RUNTIMES.pop(uid, None)
+                        STREAM_STOPS.pop(uid, None)
             # A saved receipt also guarantees that a new call can start immediately.
             if final_result is not None:await emit(final_result)
             with suppress(RuntimeError,WebSocketDisconnect):await ws.close()

@@ -12,6 +12,41 @@ from .settings import engine_configuration
 
 logger=logging.getLogger(__name__)
 
+def report_analysis_progress(uid, sid, sega_percent):
+    # Count unqueued inputs too. A cleared queue, a stale revision or a result
+    # from another engine must not make the report appear ready.
+    _, _, config = engine_configuration()
+    with transaction(False) as db:
+        rows = db.query(AnalysisJob.state, AnalysisResult.id).select_from(RecordMessage).join(
+            RecordSession, RecordSession.id == RecordMessage.recording_session_id
+        ).outerjoin(InputRevision, InputRevision.record_id == RecordMessage.id).outerjoin(
+            AnalysisJob, and_(
+                AnalysisJob.owner == uid, AnalysisJob.session_id == sid,
+                AnalysisJob.record_id == RecordMessage.id,
+                AnalysisJob.input_revision == func.coalesce(InputRevision.revision, 0),
+                AnalysisJob.engine_kind == config['engine_kind'],
+                AnalysisJob.engine_version == config['engine_version'],
+                AnalysisJob.config_version == config['config_version'],
+            )
+        ).outerjoin(AnalysisResult, AnalysisResult.job_id == AnalysisJob.id).filter(
+            RecordSession.id == sid, RecordSession.user_id == uid, RecordSession.state == 'closed',
+            RecordMessage.role == 'user', RecordMessage.text_status == 'completed',
+            func.length(func.trim(RecordMessage.content)) > 0,
+        ).all()
+    total = len(rows)
+    completed = sum(state == 'succeeded' and result is not None for state, result in rows)
+    failed = sum(state == 'failed' for state, _ in rows)
+    pending = total - completed - failed
+    details = dict(analysis_total=total, analysis_pending=pending, analysis_failed=failed)
+    if sega_percent == 100 and pending:
+        details.update(phase='report_sentiment', progress_pct=85 + 14 * (completed + failed) // total,
+                       phase_message=f'正在整理情绪变化趋势（{completed + failed}/{total}）')
+    elif sega_percent == 100 and failed:
+        details.update(phase='report_partial', progress_pct=99,
+                       phase_message='部分发言分析未完成，可先查看已有报告。')
+    return details
+
+
 class Worker:
     def __init__(self,*,clock=now,analyzer=None):
         self.refresh_configuration()

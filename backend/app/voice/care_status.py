@@ -76,8 +76,12 @@ def positive_source(db, uid, is_test, after=None):
             result = row.result if table is SegaVoiceJob else row.payload
             if (table is SegaVoiceJob and row.state != 'succeeded') or not result or result.get('model_class') not in (0,1):
                 continue
-            # A late result from an already assessed conversation cannot reopen it.
-            if after and datetime.fromisoformat((session.ended_at or session.started_at).replace('Z','+00:00')) <= datetime.fromisoformat(after.replace('Z','+00:00')):
+            # Live jobs may finish after a boundary even if the call began earlier.
+            finished = (result.get('analyzed_at') or getattr(row,'finished_at',None)
+                        or getattr(row,'updated_at',None) or session.ended_at or session.started_at)
+            instant = finished if isinstance(finished,datetime) else datetime.fromisoformat(finished.replace('Z','+00:00'))
+            if instant.tzinfo is None:instant=instant.replace(tzinfo=timezone.utc)
+            if after and instant <= datetime.fromisoformat(after.replace('Z','+00:00')):
                 continue
             revisions = result.get('input_revisions')
             identifiers = result.get('record_ids', []) + result.get('question_record_ids', [])
@@ -90,8 +94,8 @@ def positive_source(db, uid, is_test, after=None):
             if any((db.get(InputRevision, rid).revision if db.get(InputRevision, rid) else 0) != version
                    for identifier, version in revisions.items() for rid in [int(identifier)]):
                 continue
-            sources.append((session, 1 if sega_risk_positive(result) else 0))
-    latest=max(sources,key=lambda item:(item[0].ended_at or item[0].started_at,item[0].id),default=None)
+            sources.append((session, 1 if sega_risk_positive(result) else 0, instant))
+    latest=max(sources,key=lambda item:(item[2],item[0].id),default=None)
     return latest[0] if latest and latest[1]==1 else None
 
 

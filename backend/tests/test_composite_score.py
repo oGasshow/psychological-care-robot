@@ -45,7 +45,7 @@ def test_empty_invalid_and_unanswered_item_nine_are_not_normal_findings():
     assert value['item9_answered'] and value['item9_attention']
 
 
-def test_report_scope_does_not_inherit_other_call_answers(actors,manager):
+def test_session_inherits_same_episode_only_through_its_own_call(actors,manager):
     a,b=actors
     controller=setup_controller();controller.episode_id=uuid.uuid4().hex;controller.window_end=now()[:10]
     first=save(a,controller,'PHQ-9',[1]*8+[0])
@@ -53,7 +53,13 @@ def test_report_scope_does_not_inherit_other_call_answers(actors,manager):
     route=f'/api/robot-insights/reports/template/{second}'
     public=a.request('GET',route).json()
     combined=public['combined_score']
-    assert combined['answered']==7 and combined['score']==16 and combined['confidence']==43.75
+    assert combined['answered']==16 and combined['score']==15 and combined['confidence']==100
+    original=a.request('GET',f'/api/robot-insights/reports/template/{first}').json()
+    assert original['combined_score']['answered']==9
+    assert original['combined_score']['confidence']==56.25
+    with SessionLocal() as db:
+        only=for_sessions(db,a.uid,[second])
+        assert only['answered']==7 and only['score']==16 and only['confidence']==43.75
     with SessionLocal() as db:scoped={'combined_score':for_sessions(db,a.uid,[first,second])}
     assert scoped['combined_score']['answered']==16 and scoped['combined_score']['score']==15
     assert scoped['combined_score']['score_kind']=='complete'

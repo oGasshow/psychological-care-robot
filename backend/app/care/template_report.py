@@ -4,72 +4,136 @@ from hashlib import sha256
 import json,re
 from ..models import User
 from ..robot_records import RecordMessage,RecordSession,owned,summary,now
-from ..voice.screening import OPTIONS
+from ..voice.screening import ITEMS,OPTIONS
 from .service import CareError,effective,exclusion
 from .reports import trends_data
 from .report_facts import dt,stamp
 from .composite_score import for_sessions
 from .safety_notice import dialogue_danger_notice
+from .report_context import own_clauses
 
 VERSION='user-report-template-20261123-v2'
 BJ=timezone(timedelta(hours=8))
 PERIODS={'session':'本次对话','three_days':'近72小时','week':'近168小时'}
 VALUES={'negative':0,'neutral':50,'positive':100}
-THIRD=re.compile(r'^(?:我(?:的)?(?:妈妈|爸爸|母亲|父亲|朋友|同事|孩子|儿子|女儿|家人)|他|她|朋友|同事|家人)')
-HYPOTHETICAL=re.compile(r'如果|假如|假设|举个例子|你觉得|你会|是什么意思|你能')
 DOMAINS={
-    'emotion_life':('情绪与生活状态',r'心情|情绪|压力|烦|难过|开心|高兴|低落|生活|孤独|盼头|家人|朋友|散步'),
-    'sleep_interest':('睡眠／兴趣变化',r'睡|失眠|早醒|兴趣|乐趣|喜欢|爱好|提不起'),
-    'daily_function':('日常功能影响',r'工作|学习|上课|作业|上班|请假|迟到|照顾|自理|做饭|洗漱|家务|无法出门|不能出门'),
+    'emotion_life':('情绪与生活状态',r'心情|情绪|压力|烦|难过|开心|高兴|低落|生活|孤独|盼头|家人|朋友|散步|疲倦|疲惫|精力|力气'),
+    'sleep_interest':('睡眠／兴趣变化',r'睡|失眠|早醒|兴趣|兴致|乐趣|喜欢|爱好|提不起'),
+    'daily_function':('日常功能影响',r'工作|学习|上课|作业|上班|请假|迟到|照顾|自理|做饭|洗漱|家务|无法出门|不能出门|社交'),
 }
-SIGNALS=[('sleep','睡眠困扰',3,r'睡不着|失眠|总是早醒'),
-    ('interest','兴趣下降',1,r'提不起兴趣|没有兴趣|什么都不想做'),
-    ('fatigue','疲倦无力',4,r'总是很累|浑身没劲|一点力气也没有'),
-    ('fluctuation','情绪波动',None,r'情绪起伏很大|情绪反复波动|情绪忽好忽坏'),
-    ('self_criticism','自我否定',6,r'觉得自己没用|觉得自己一无是处'),
-    ('withdrawal','社交退缩',None,r'不想和人来往|不愿和人交流|刻意回避社交')]
+# The section and PHQ item travel with the matcher. Only the public flag and
+# record IDs leave this module, never the internal evidence or safety excerpts.
+SIGNALS=[
+    ('sleep','睡眠困扰','sleep_interest',3,
+     r'睡不着|失眠|早醒|睡(?:得)?不(?:太|大|怎么|够|踏实|安稳)?好|睡(?:得)?不(?:踏实|安稳|醒)|'
+     r'睡眠(?:不好|不佳|很差|差|不足|中断|质量差|困扰)|难(?:以)?入睡|入睡困难|很难睡着|'
+     r'翻来覆去.{0,6}睡|(?:半夜|夜里)(?:总|老|经常|容易)?醒'),
+    ('interest','兴趣下降','sleep_interest',1,
+     r'提不起(?:什么)?(?:兴趣|兴致|劲)|没(?:有|什么)?(?:兴趣|兴致|乐趣)|缺(?:少|乏)(?:兴趣|乐趣)|'
+     r'什么都不想(?:做|干)|做什么都没(?:意思|劲)|觉得没(?:什么)?意思'),
+    ('fatigue','疲倦无力','emotion_life',4,
+     r'总是很累|浑身没劲|一点力气也没有|(?:经常|一直|最近|特别|好|很|太)(?:疲倦|疲惫|乏力)|'
+     r'(?:感觉|觉得|特别|一直|总是)很累|(?:没什么|没有|没)(?:力气|精力)|缺乏精力|精疲力竭|筋疲力尽'),
+    ('fluctuation','情绪波动','emotion_life',None,
+     r'情绪起伏(?:很大|大)|情绪(?:反复)?波动|情绪忽好忽坏|情绪(?:不稳定?|失控|崩溃|上来)|'
+     r'控制不住.{0,6}(?:脾气|情绪|发脾气|想哭)|心里堵得慌|喘不过气'),
+    ('self_criticism','自我否定','emotion_life',6,
+     r'觉得自己(?:很)?没用|觉得自己一无是处|(?:我|自己)(?:很|真|太)没用|什么都做不好|自责|'
+     r'责怪自己|否定自己|讨厌自己|看不起自己|觉得自己(?:很差|很糟糕|让人失望)'),
+    ('withdrawal','社交退缩','daily_function',None,
+     r'不想和.{0,4}(?:来往|沟通|交流|说话)|不愿和.{0,4}(?:交流|来往|沟通)|(?:刻意)?回避社交|'
+     r'不想(?:参加.{0,6}活动|出门见人)|(?:只想|就想)一个人待着|(?:大家|同学)都?孤立我|被.{0,4}孤立'),
+]
+NEGATED=re.compile(r'没有(?!兴趣|兴致|乐趣|力气|精力)|并不|并非|从未|不再|不是|否认|(?:不|没|无)\s*$')
 
 
-def self_sentences(messages,danger_ids):
-    from .report_context import own_clauses
-    yield from own_clauses(messages,danger_ids)
+def _signal_match(pattern,clause):
+    if re.search(r'以前|曾经|去年|之前',clause) and not re.search(r'现在仍|最近仍|现在还',clause):
+        return None
+    for match in re.finditer(pattern,clause):
+        # “没有兴趣” is a symptom, but “没有兴趣下降” denies the symptom.
+        if re.match(r'没(?:有)?(?:兴趣下降|精力不足|力气不足)',clause[match.start():]):
+            continue
+        prefix=clause[max(0,match.start()-8):match.start()]
+        if not NEGATED.search(prefix):
+            return match
+    return None
 
 
-def dialogue_sections(messages,confirmed,danger_ids):
-    sentences=list(self_sentences(messages,danger_ids))
-    sections={}
-    for key,(title,pattern) in DOMAINS.items():
-        candidates=[(m,t) for m,t in sentences if re.search(pattern,t)]
-        # Latest relevant originals, never a generated claim of worsening/improvement.
-        selected=candidates[-2:]
-        sections[key]=dict(title=title,status='recorded' if selected else 'not_mentioned',
-            text='；'.join('用户自述：“'+t[:110]+('…' if len(t)>110 else '')+'”' for _,t in selected)
-                if selected else '本报告范围内未提供足够相关信息。',
-            source_record_ids=list(dict.fromkeys(m['record_id'] for m,_ in selected)))
-    by_item={x['item']:x['value'] for x in confirmed if x['scale_id']=='PHQ-9'}
-    for key,items in [('emotion_life',[(2,'低落或缺少盼头'),(1,'兴趣或乐趣降低')]),
-                      ('sleep_interest',[(3,'睡眠相关困扰'),(1,'兴趣或乐趣降低')])]:
-        if sections[key]['status']=='not_mentioned':
-            readings=[f'{label}：近两周自述“{OPTIONS[by_item[i]]}”' for i,label in items if i in by_item]
-            if readings:sections[key].update(status='confirmed_answers',text='；'.join(readings)+'。依据为本范围内已确认问答。')
-    return sections,sentences
-
-
-def risk_signals(confirmed,sentences,danger):
-    phq={a['item']:a['value'] for a in confirmed if a['scale_id']=='PHQ-9'}
-    result=[]
-    for key,label,item,pattern in SIGNALS:
-        refs=[]
-        for m,text in sentences:
-            if re.search(r'以前|曾经|去年|之前',text) and not re.search(r'现在仍|最近仍|现在还',text):
-                continue
-            for match in re.finditer(pattern,text):
-                if not re.search(r'没有|并不|并非|从未|不再|不是|否认|(?:不|没|无)\s*$',text[max(0,match.start()-8):match.start()]):
-                    refs.append(m['record_id'])
-        result.append(dict(key=key,label=label,confirmed=bool(refs) or bool(item and phq.get(item,0)>0),source_record_ids=sorted(set(refs))))
-    result.append(dict(key='safety',label='自伤相关表达（需单独核实）',
+def risk_signals(phq,sentences,danger):
+    signals=[]
+    evidence={key:[] for key in DOMAINS}
+    for key,label,domain,item,pattern in SIGNALS:
+        refs=set()
+        latest=None
+        for index,(message,clause) in enumerate(sentences):
+            match=_signal_match(pattern,clause)
+            if match:
+                refs.add(message['record_id'])
+                latest=(index,match.span())
+        answer=phq.get(item,0) if item else 0
+        if latest or answer>0:
+            evidence[domain].append((latest,item,answer))
+        signals.append(dict(key=key,label=label,confirmed=bool(refs) or answer>0,source_record_ids=sorted(refs)))
+    signals.append(dict(key='safety',label='自伤相关表达（需单独核实）',
         confirmed=bool(danger['count']) or phq.get(9,0)>0,source_record_ids=[s['record_id'] for s in danger['sources']]))
-    return result
+    return signals,evidence
+
+
+def _excerpts(clause,spans):
+    # Keep the actual supporting words visible even in a long, unpunctuated turn.
+    end=-1
+    for offset,stop in sorted(spans):
+        if stop<=end:continue
+        start=max(0,offset-60) if len(clause)>110 else 0
+        end=start+110
+        text=('…' if start else '')+clause[start:end]+('…' if len(clause)>end else '')
+        yield '用户自述：“'+text+'”'
+
+
+PHQ_FALLBACK={
+    'emotion_life':((2,'低落或缺少盼头'),),
+    'sleep_interest':((3,'睡眠相关困扰'),(1,'兴趣或乐趣降低')),
+}
+
+
+def dialogue_sections(sentences,phq,evidence):
+    sections={}
+    for domain,(title,pattern) in DOMAINS.items():
+        selected={}
+        answers=[]
+        for hit,item,value in evidence[domain]:
+            if hit is not None:
+                index,span=hit
+                # Multiple signals may be supported by a single clause.
+                selected.setdefault(index,[]).append(span)
+            else:
+                answers.append(f'{ITEMS["PHQ-9"][item-1]}（{OPTIONS[value]}）')
+        # Keep up to two quotes for general context, without dropping evidence
+        # when three different checked signals belong to the same section.
+        for index in reversed(range(len(sentences))):
+            if len(selected)>=2:break
+            if index not in selected and re.search(pattern,sentences[index][1]):
+                selected[index]=[(0,0)]
+        quotes=[]
+        refs=[]
+        for index in sorted(selected):
+            message,clause=sentences[index]
+            refs.append(message['record_id'])
+            quotes.extend(_excerpts(clause,selected[index]))
+        parts=quotes.copy()
+        if answers:
+            parts.append('已确认问答：'+'、'.join(answers))
+        if not parts:
+            # Preserve the previous neutral and low-mood fallback when there
+            # is no quoted material or positive screening evidence.
+            items=PHQ_FALLBACK.get(domain,())
+            readings=[f'{label}：近两周自述“{OPTIONS[phq[i]]}”' for i,label in items if i in phq]
+            if readings:parts.append('；'.join(readings)+'。依据为本范围内已确认问答。')
+        sections[domain]=dict(title=title,status='recorded' if quotes else 'confirmed_answers' if parts else 'not_mentioned',
+            text='；'.join(parts) if parts else '本报告范围内未提供足够相关信息。',
+            source_record_ids=list(dict.fromkeys(refs)))
+    return sections
 
 
 def emotion_chart(data,messages,period,start,end,sessions=None):
@@ -154,12 +218,20 @@ def _session_scale_hint(db, uid, session):
 
 def _build_template_report(db,uid,period,generated,sessions,data,start,end,*,is_test):
     rows=data.pop('records')
+    if period == 'session':
+        rows.sort(key=lambda row: row.sequence_no)
     messages=[dict(role=r.role,text_status=r.text_status,occurred_at=r.occurred_at,**effective(db,r)) for r in rows if not exclusion(r)]
-    combined=for_sessions(db,uid,[s.id for s in sessions],allowed_record_ids={r.id for r in rows})
+    combined=for_sessions(db,uid,[s.id for s in sessions],allowed_record_ids={r.id for r in rows},
+                          include_session_answers=period == 'session')
     confirmed=combined.pop('confirmed_items',[]);instruments=combined.pop('instruments',[])
     danger=dialogue_danger_notice(db,rows)
-    sections,sentences=dialogue_sections(messages,confirmed,{s['record_id'] for s in danger['sources']})
-    signals=risk_signals(confirmed,sentences,danger)
+    sentences=list(own_clauses(messages,{s['record_id'] for s in danger['sources']}))
+    # Only sections 03/04 inherit prior answers. Narrative, safety and emotion
+    # evidence must remain local to this conversation.
+    local_items=combined.pop('anchor_items',confirmed)
+    phq={a['item']:a['value'] for a in local_items if a['scale_id']=='PHQ-9'}
+    signals,evidence=risk_signals(phq,sentences,danger)
+    sections=dialogue_sections(sentences,phq,evidence)
     support=any(s['key']=='safety' and s['confirmed'] for s in signals)
     transcript_rows=[r for r in rows if r.role=='user']
     transcription=('completed' if transcript_rows and all(r.text_status=='completed' and r.content.strip() for r in transcript_rows)
@@ -171,13 +243,16 @@ def _build_template_report(db,uid,period,generated,sessions,data,start,end,*,is_
         elapsed+=max(0,(b-a).total_seconds())
     overview=(f'本报告纳入 {len(sessions)} 段已结束的完整对话、{len(messages)} 条有效用户发言。' if sessions
         else '本报告范围暂无符合条件的已结束完整对话。')
+    if period == 'session':
+        overview = f'本报告纳入 1 次完整对话段，共 {len(messages)} 条有效用户发言。'
     from ..user_profiles import report_profile
     chart=emotion_chart(data,messages,period,start,end,sessions)
     from .report_advice import advice
     suggestions=advice(combined,signals,chart,sections,support)
     personal=report_profile(db,uid)
     from .safety_alerts import contact_alert
-    contact=contact_alert(db,uid,[s.id for s in sessions],danger= danger,combined=combined,personal=personal)
+    alert_score=dict(combined,item9_attention=phq.get(9,0)>0) if period=='session' else combined
+    contact=contact_alert(db,uid,[s.id for s in sessions],danger=danger,combined=alert_score,personal=personal)
     dto=dict(template_version=VERSION,username=db.get(User,uid).username,generated_at=generated,
         user_id=uid,personal_profile=personal,
         report_range=period,range_label=PERIODS[period],time_from=start,time_to=end,is_test=bool(is_test),

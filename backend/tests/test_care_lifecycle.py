@@ -125,3 +125,113 @@ def test_completed_task_keeps_unresolved_safety_check(actors):
     store_plan(actor.uid,True,controller)
     following=resume(actor)
     assert following.stage=='checking_in' and following.needs_current_safety_check
+
+
+def session_report(actor,sid):
+    response=actor.request('GET',f'/api/robot-insights/reports/template/{sid}?period=session')
+    assert response.status_code==200
+    return response.json()
+
+
+def test_session_cumulative_episode_has_as_of_boundary_and_own_evidence(actors):
+    from app.voice.negative_emotion import _close_pool
+    from app.voice.screening import ScreeningResult
+    actor,_=actors
+    prediction(actor,1)
+    values=[1,2,3,1,0,0,0,0,0]
+    first=answer_items(actor,resume(actor),range(1,4),values)
+    before=session_report(actor,first)
+    assert before['combined_score']['answered']==3
+    assert before['combined_score']['confidence']==18.75
+    assert before['instruments'][0]['observed_score']==6
+    ongoing=resume(actor)
+    chat=answer_items(actor,ongoing,[],values)
+    assert session_report(actor,chat)['combined_score']['answered']==3
+    continued=resume(actor)
+    continued.window_end='2099-02-02'
+    second=answer_items(actor,continued,range(4,10),values)
+    _close_pool.submit(lambda:None).result(timeout=10)
+    value=session_report(actor,second)
+    assert value['combined_score']['answered']==9
+    assert value['combined_score']['observed_score']==7
+    assert value['combined_score']['confidence']==56.25
+    assert value['instruments'][0]['answered']==9 and value['instruments'][0]['status']=='complete'
+    assert value['user_turns']==len(value['emotion_trend']['points'])==6
+    assert value['conversation_count']==1
+    assert [v['key'] for v in value['signals'] if v['confirmed']]==['fatigue']
+    assert '睡眠中断' not in value['summary_sections']['sleep_interest']['text']
+    assert session_report(actor,first)['combined_score']==before['combined_score']
+    # Even a later receipt accidentally mirrored into an earlier snapshot
+    # cannot pull its newer sources into the earlier report.
+    with transaction(True) as db:
+        from copy import deepcopy
+        db.get(ScreeningResult,first).payload=deepcopy(db.get(ScreeningResult,second).payload)
+    assert session_report(actor,first)['combined_score']['answered']==3
+    fifth=resume(actor)
+    sid=actor.create('voice_'+uuid4().hex,started_at=now()).json()['recording_session_id']
+    actor.send(sid,content='今天想聊一本书。',occurred_at=now())
+    actor.request('POST',f'/api/robot-records/sessions/{sid}/close',json={'ended_at':now(),'last_sequence_no':1})
+    save_result(actor.uid,sid,fifth)
+    after=session_report(actor,sid)
+    assert after['combined_score']['score'] is None and not after['instruments']
+    assert session_report(actor,second)['combined_score']['answered']==9
+
+
+def test_cooldown_new_positive_open_job_resets_answers_and_never_recounts_old_inputs(actors,monkeypatch):
+    from datetime import datetime,timedelta,timezone
+    from app.robot_records import RecordMessage
+    from app.voice import negative_emotion as gate,sega_live
+    from app.voice.collection_plan import CollectionPlan,key
+    from app.voice.screening import ScreeningResult
+    from app.voice.care_status import recent_completion
+    from app.care.settings import engine_configuration
+    actor,_=actors
+    prediction(actor,1)
+    controller=resume(actor)
+    old=controller.episode_id
+    previous=answer_items(actor,controller,range(1,10),[1]*8+[0])
+    gate._close_pool.submit(lambda:None).result(timeout=10)
+    plan=read_plan(actor.uid,True)
+    assert recent_completion(plan) and len(plan['answers'])==9
+    with transaction() as db:
+        state=db.get(gate.NegativeEmotionState,key(actor.uid,True))
+        assert state.negative_count==0 and state.counted_record_ids=={}
+        assert state.last_counted_record_id>=max(r.id for r in db.query(RecordMessage).filter_by(
+            recording_session_id=previous,role='user'))
+        saved=db.get(ScreeningResult,previous).payload
+    instant=datetime.now(timezone.utc)
+    def stamp(days):return (instant-timedelta(days=days)).isoformat(timespec='microseconds').replace('+00:00','Z')
+    sid=actor.create('voice_'+uuid4().hex,started_at=stamp(18)).json()['recording_session_id']
+    capture=sega_live.CallAudio('male')
+    actor.send(sid,1,content='我很难过。',occurred_at=stamp(17))
+    for i in range(9):
+        q,a=f'q{i}',f'a{i}'
+        actor.send(sid,2*i+2,role='assistant',playback_status='completed',content='愿意聊聊吗？',
+                   external_message_id=q,occurred_at=now())
+        actor.send(sid,2*i+3,content='今天很难过。',external_message_id=a,occurred_at=now())
+        if i>=6:capture.pairs.append((q,a,b'\x00\x08'*4800))
+    sega_live.stage_audio(actor.uid,sid,capture)
+    assert gate.evaluate_checkpoint_gate(actor.uid,sid) is None
+    with transaction(True) as db:
+        assert db.get(SegaVoiceJob,sid) is None
+        row=db.get(CollectionPlan,key(actor.uid,True))
+        row.payload={**row.payload,'completed_at':stamp(15)}
+        # A result created during an earlier period must not restart this test.
+        for job in db.query(SegaVoiceJob).filter_by(owner=actor.uid):
+            job.result={**job.result,'analyzed_at':stamp(16)}
+    with transaction() as db:
+        _,_,missing=gate._snapshot(db,actor.uid,True,engine_configuration()[2],sid)
+        assert len(missing)==9
+    monkeypatch.setattr(sega_live,'available',lambda:True)
+    monkeypatch.setattr(sega_live,'extractor_config',lambda:'fixture')
+    monkeypatch.setattr(sega_live,'infer',lambda cfg,inputs,audio,cb:dict(status='succeeded',model_class=1,
+        source_kind='automatic_voice_experimental',record_ids=[p['answer_id'] for p in inputs['pairs']],
+        question_record_ids=[p['question_id'] for p in inputs['pairs']]))
+    assert gate.evaluate_checkpoint_gate(actor.uid,sid)=='pending'
+    assert sega_live.step()
+    fresh=read_plan(actor.uid,True)
+    assert fresh['episode_id']!=old and fresh['answers']=={} and fresh['completed_at'] is None
+    assert fresh['needs_collection'] and fresh['status']=='waiting_context'
+    assert fresh['target_scales']==['PHQ-9']
+    with transaction() as db:assert db.get(ScreeningResult,previous).payload==saved
+    assert session_report(actor,previous)['combined_score']['answered']==9

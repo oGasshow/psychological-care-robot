@@ -17,6 +17,15 @@ class SegaAnalysis(Base):
     owner=Column(Integer,nullable=False,index=True)
     payload=Column(JSON,nullable=False)
 
+def timeout_seconds(stage):
+    defaults = {'EXTRACT': 360, 'INFER': 180}
+    default = defaults[stage]
+    try:
+        return max(1, int(os.getenv(f'ROBOT_CARE_SEGA_{stage}_TIMEOUT', str(default))))
+    except ValueError:
+        return default
+
+
 def config():
     python=Path(os.getenv('ROBOT_CARE_SEGA_PYTHON',str(ROOT/'runtime/sega_env/Scripts/python.exe')))
     reference=Path(os.getenv('ROBOT_CARE_SEGA_REFERENCE',str(ROOT/'runtime/sega_reference')))
@@ -42,7 +51,7 @@ def execute(*,fixture=False,features=None,features_bytes=None):
     # Model worker never needs application/cloud credentials.
     env={k:v for k,v in os.environ.items() if not any(s in k.upper() for s in ('KEY','TOKEN','PASSWORD','SECRET','DATABASE_URL'))}
     try:
-        options=dict(cwd=ROOT,env=env,capture_output=True,timeout=150,
+        options=dict(cwd=ROOT,env=env,capture_output=True,timeout=timeout_seconds('INFER'),
                      creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         if features_bytes is None:
             result=subprocess.run(args,text=True,encoding='utf-8',errors='replace',**options)
@@ -55,13 +64,25 @@ def execute(*,fixture=False,features=None,features_bytes=None):
     except (OSError,ValueError,IndexError,subprocess.TimeoutExpired):return dict(status='failed',error_type='sega_execution_unavailable')
 
 def session_status(uid,sid):
-    from .sega_live import SegaVoiceJob
-    with SessionLocal() as db:
+    from .sega_live import SegaVoiceJob, SegaStaging, progress
+    from ..robot_records import transaction
+    # Read the gate and its replacement job in one snapshot, even over SSH.
+    with transaction(False) as db:
         session=owned(db,sid,uid);row=db.get(SegaAnalysis,sid)
-        job=db.query(SegaVoiceJob).filter_by(session_id=sid,owner=uid).first()
+        from sqlalchemy.orm import defer
+        job=db.query(SegaVoiceJob).options(defer(SegaVoiceJob.audio)).filter_by(session_id=sid,owner=uid).first()
         automatic=job.state if job else None
+        checking = db.query(SegaStaging.session_id).filter_by(session_id=sid,owner=uid).filter(
+            SegaStaging.gate_after.isnot(None)).first()
+        if checking and automatic not in ('pending','running'):
+            automatic = 'awaiting_sentiment'
+        elif not job:
+            from .negative_emotion import NegativeEmotionState, key
+            state = db.get(NegativeEmotionState, key(uid, session.is_test))
+            if state and state.last_session_id == sid:
+                automatic = state.last_status
         automatic_result=None
-        if job and job.state=='succeeded' and job.result:
+        if job and automatic=='succeeded' and job.result:
             from .care_status import automatic_review_status
             automatic_result={k:job.result[k] for k in ('model_class','engine','source_kind') if k in job.result}
             automatic_result['followup_verification']=('sega_source_current'
@@ -75,7 +96,10 @@ def session_status(uid,sid):
                 for identifier,revision in result.get('input_revisions',{}).items()):
             result={k:v for k,v in result.items() if k not in ('model_class','logits')}
             result.update(status='needs_revalidation',reason='source_text_changed')
-        return dict(**status(),result=result,automatic_status=automatic,automatic_result=automatic_result,
+        stage = progress(automatic or ('open' if session.state == 'open' else 'not_queued'))
+        if job and job.result and job.state == 'running':
+            stage = progress(job.result.get('phase', 'extracting_features'))
+        return dict(**status(), **stage, result=result,automatic_status=automatic,automatic_result=automatic_result,
             input_status='available_experimental_features' if row else 'missing_aligned_audio_and_auxiliary_features')
 
 async def analyze_features(uid,sid,request:Request):

@@ -5,7 +5,7 @@ if(!['.next','.next-collection-demo'].includes(buildDir))throw new Error('Invali
 const nextConfig: NextConfig = {
   distDir: buildDir,
   typescript: {tsconfigPath:buildDir==='.next'?'tsconfig.json':'tsconfig.demo.json'},
-  /* config options here */
+  experimental: { proxyTimeout: 120_000 },
   devIndicators: false,  // 关闭构建指示器
   reactCompiler: true,
   async rewrites() {

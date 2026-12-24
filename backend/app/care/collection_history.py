@@ -7,7 +7,7 @@ from .scale_catalog import session_score
 
 
 def collection_history(db,owner,*,session_ids=None,allowed_record_ids=None,limit=100,session_only=False,
-                       verify_current=False,saved_rows=None):
+                       verify_current=False,saved_rows=None,include_session_answers=False):
     query=db.query(RecordSession).filter(RecordSession.user_id==owner,RecordSession.state!='deleted',
         RecordSession.source=='doubao_realtime')
     if session_ids is not None:
@@ -19,6 +19,22 @@ def collection_history(db,owner,*,session_ids=None,allowed_record_ids=None,limit
         saved=db.get(ScreeningResult,session.id)
         payload=deepcopy(saved.payload) if saved and saved.owner==owner else None
         progress=trace.payload if trace and trace.owner==owner else {}
+        if include_session_answers and progress.get('session_answers'):
+            # Only the single-login report opts in. Recheck these answers below
+            # against the same current revisions and original Q/A as all others.
+            payload = payload or {**progress, 'scales': []}
+            scales = {scale['scale']: scale for scale in payload['scales']}
+            for key, answer in progress['session_answers'].items():
+                name, number = key.split(':')
+                index = int(number) - 1
+                if name not in scales:
+                    scale = dict(scale=name, items=[None] * len(ITEMS[name]), answered=0)
+                    scales[name] = scale
+                    payload['scales'].append(scale)
+                scale = scales[name]
+                scale['items'][index] = answer
+                scale['answered'] = sum(item is not None for item in scale['items'])
+            payload['triggered'] = True
         row=dict(snapshot_kind=(payload or progress).get('snapshot_kind'),recording_session_id=session.id,started_at=session.started_at,is_test=bool(session.is_test),
             episode_id=(payload or progress).get('episode_id'),demo_mode=bool((payload or progress).get('demo_mode')),trigger_origin=(payload or progress).get('trigger_origin'),
             source='conversation_assisted',formal_assessment=False,stage=progress.get('stage','not_recorded'),
@@ -114,6 +130,9 @@ def collection_history(db,owner,*,session_ids=None,allowed_record_ids=None,limit
                     and (allowed_record_ids is None or all(record.id in allowed_record_ids for record in transcript))
                     and not db.query(InputRevision.record_id).filter(
                         InputRevision.record_id.in_([record.id for record in transcript])).first()):
+                # A user can explicitly retest in the same open recording.
+                start=progress.get('manual_started_at')
+                if start:transcript=[r for r in transcript if r.occurred_at>=start]
                 verified=verify_saved_call_answers(sorted(transcript,key=lambda record:record.sequence_no))
                 for key,answer in verified.items():
                     scale,index=key.split(':')

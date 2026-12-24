@@ -324,3 +324,78 @@ def test_empty_hint_uses_valid_sources_without_changing_the_session_fingerprint(
     corrected=quiet_report()
     assert corrected['scale_empty_hint'] is None and corrected['combined_score']['score'] is None
     assert corrected['source_snapshot_hash']==baseline['source_snapshot_hash']
+
+
+@pytest.mark.parametrize('sleep',['我最近有点睡不好','我最近有点睡不太好'])
+def test_colloquial_sleep_has_shared_evidence_in_sections_06_07_08(actors,manager,sleep):
+    a,_=actors
+    sid=call(a,texts=[sleep+'。','我喜欢听歌。','我还喜欢画画。','我现在有新的爱好。'])
+    report=a.request('GET',P+str(sid)).json()
+    checked=[s for s in report['signals'] if s['confirmed']]
+    assert [s['key'] for s in checked]==['sleep']
+    section=report['summary_sections']['sleep_interest']
+    assert f'用户自述：“{sleep}”' in section['text']
+    assert set(checked[0]['source_record_ids'])<=set(section['source_record_ids'])
+    assert '睡眠困扰' in report['suggestions'][0]
+    admin=manager.request('GET',f'/api/care-management/template-reports/{sid}').json()['report']
+    for key in ('signals','summary_sections','suggestions','source_snapshot_hash'):
+        assert admin[key]==report[key]
+
+
+def test_phq_only_evidence_is_appended_even_with_recorded_clauses(actors):
+    a,_=actors
+    sid=save(a,setup_controller(),'PHQ-9',[1,0,2,1,0,3,0,0,0])
+    call(a,texts=['今天很开心。','最近我喜欢散步。'])
+    report=a.request('GET',P+f'{sid}?period=three_days').json()
+    checked=[s for s in report['signals'] if s['confirmed']]
+    assert [s['key'] for s in checked]==['sleep','interest','fatigue','self_criticism']
+    assert all(not s['source_record_ids'] for s in checked)
+    sections=report['summary_sections']
+    emotion=sections['emotion_life']
+    assert emotion['status']=='recorded' and '今天很开心' in emotion['text']
+    assert '；已确认问答：疲倦或缺乏精力（有几天）' in emotion['text']
+    assert '自责或觉得自己让人失望（几乎每天）' in emotion['text']
+    sleep=sections['sleep_interest']['text']
+    assert '喜欢散步' in sleep and '已确认问答' in sleep
+    assert '睡眠中断或睡得过多（超过一半的天数）' in sleep
+    assert '做事缺少兴趣或乐趣（有几天）' in sleep
+    assert all(s['label'] in report['suggestions'][0] for s in checked)
+
+
+def test_all_signals_keep_priority_and_safety_source_stays_private(actors):
+    a,_=actors
+    sid=call(a,texts=['我夜里容易醒。','我什么都不想干。','我浑身没劲。','我心里堵得慌。',
+                      '我总是自责。','我只想一个人待着。','最近工作顺利。','我今天很开心。','我又去散步了。',
+                      '我有点不想活了都，半夜总醒。'])
+    report=a.request('GET',P+str(sid)).json()
+    sections=report['summary_sections']
+    assert all(s['confirmed'] for s in report['signals'])
+    for field,phrases in [('sleep_interest',['夜里容易醒','什么都不想干']),
+                          ('emotion_life',['浑身没劲','心里堵得慌','总是自责']),
+                          ('daily_function',['只想一个人待着','工作顺利'])]:
+        assert all(t in sections[field]['text'] for t in phrases)
+    assert '不想活' not in str(sections) and '半夜总醒' not in str(sections)
+    assert '人工联系紧急联系人' in report['suggestions'][0]
+
+
+@pytest.mark.parametrize('text,expected',[
+    ('我睡得不踏实','sleep'),('我翻来覆去很难睡着','sleep'),('我的睡眠质量差','sleep'),
+    ('我提不起什么兴致','interest'),('我没有兴趣','interest'),('做什么都没意思','interest'),
+    ('我最近乏力','fatigue'),('我没有精力','fatigue'),('我筋疲力尽','fatigue'),
+    ('我最近情绪不稳定','fluctuation'),('我控制不住想哭','fluctuation'),('我喘不过气','fluctuation'),
+    ('我觉得自己很差','self_criticism'),('我什么都做不好','self_criticism'),
+    ('我不想和别人说话','withdrawal'),('同学都孤立我','withdrawal'),
+    ('我很难过，很孤独。',None),('我没有兴趣下降。',None),('我没有睡不好。',None),
+    ('我之前失眠，现在睡得很好。',None),('我没有失眠，睡得很好。',None),('我不失眠。',None),
+    ('我妈妈睡不太好。',None),('如果我难以入睡。',None),('我并非总是很累。',None),
+    ('我不再自责。',None),('我从未回避社交。',None),('今天和朋友散步很开心。',None),
+])
+def test_signal_evidence_language_boundaries(text,expected):
+    from app.care.template_report import risk_signals,dialogue_sections
+    from app.care.report_context import own_clauses
+    sentences=list(own_clauses([dict(record_id=1,effective_content=text)]))
+    flags,evidence=risk_signals({},sentences,dict(count=0,sources=[]))
+    assert [flag['key'] for flag in flags if flag['confirmed']]==([expected] if expected else [])
+    if expected:
+        sections=dialogue_sections(sentences,{},evidence)
+        assert any(text in section['text'] for section in sections.values())

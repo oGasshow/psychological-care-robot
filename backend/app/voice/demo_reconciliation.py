@@ -35,6 +35,19 @@ def _already_registered(db, uid, external, episode_id):
 
 def register_in_db(db,uid,external,controller):
     if not (controller.streamlined and controller.episode_id and collection_policy().enabled):return
+    # An explicit retest can replace the episode without closing this login.
+    # Only repoint the receipt of this owner's still-open voice recording.
+    if getattr(controller,'manual_started_at',None):
+        prior=db.get(DemoAnswerReview,external)
+        if (prior and prior.owner==uid and prior.episode_id!=controller.episode_id and
+                db.query(RecordSession.id).filter_by(user_id=uid,external_session_id=external,
+                    source='doubao_realtime',state='open').first()):
+            prior.episode_id=controller.episode_id
+            prior.window_end=controller.window_end
+            prior.state='pending'
+            prior.input_hash=None
+            prior.updated_at=now()
+            return
     if not _already_registered(db, uid, external, controller.episode_id):
         db.add(DemoAnswerReview(external=external,owner=uid,episode_id=controller.episode_id,
             window_end=controller.window_end,state='pending',updated_at=now()))
@@ -145,6 +158,8 @@ def _pending_inputs(db, job, policy):
         if saved.payload['status'] == 'declined' and not saved.payload.get('stop_reason'):
             repair = saved
     rows = db.query(RecordMessage).filter_by(recording_session_id=target.id,text_status='completed').order_by(RecordMessage.sequence_no).all()
+    if plan.get('manual_started_at'):
+        rows=[r for r in rows if r.occurred_at>=plan['manual_started_at']]
     drafts = effective_map(db, rows)
     signature = hashlib.sha256(json.dumps(dict(version=RECONCILIATION_VERSION,episode=job.episode_id,window=job.window_end,
         status=plan['status'],answers=sorted(plan['answers']),rows=[(r.id,drafts[r.id]['input_revision'],drafts[r.id]['effective_content'])

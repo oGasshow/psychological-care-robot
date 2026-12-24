@@ -1,5 +1,5 @@
 """认证相关路由"""
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from ..database import get_db
@@ -48,7 +48,7 @@ async def register(user_data: UserRegister, db: Session = Depends(get_db)):
     )
 
 @router.post("/login", response_model=Token)
-async def login(user_data: UserLogin, db: Session = Depends(get_db)):
+async def login(user_data: UserLogin, request: Request, db: Session = Depends(get_db)):
     """用户登录"""
     # 查找用户
     user = db.query(User).filter(User.username == user_data.username).first()
@@ -80,6 +80,15 @@ async def login(user_data: UserLogin, db: Session = Depends(get_db)):
     
     # 生成 JWT token
     access_token = create_access_token(data={"sub": user.username})
+    if not manager and role() != 'central':
+        from ..voice.api import finalize_period
+        uid = user.id
+        db.close()
+        from ..voice.recording import has_pending, internal_base
+        if has_pending(uid):
+            await finalize_period(uid, access_token, internal_base(request.scope))
+        else:
+            await finalize_period(uid)
     
     return Token(access_token=access_token)
 

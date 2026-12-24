@@ -12,6 +12,46 @@ def core_controller(scale, index):
     return controller
 
 
+def test_final_assistant_question_updates_policy_only_when_the_question_changes():
+    controller = core_controller('PHQ-9', 1)
+    version = controller.version
+    say(controller, CORE_OPENERS['PHQ-9', 1], 'assistant')
+    assert controller.version == version + 1
+    say(controller, CORE_OPENERS['PHQ-9', 1], 'assistant')
+    assert controller.version == version + 1
+    say(controller, CORE_OPENERS['PHQ-9', 2], 'assistant')
+    assert controller.version == version + 2
+    say(controller, '今天发生了什么事？', 'assistant')
+    assert controller.question_key is None and controller.version == version + 3
+
+
+def test_spoken_question_skips_saved_items_across_scales_without_recording_an_answer():
+    controller = core_controller('GAD-7', 7)
+    controller.target_scales = ['GAD-7', 'PHQ-9']
+    controller.answers = {f'GAD-7:{i}': {'value': 0} for i in range(1, 7)}
+    controller.answers['PHQ-9:1'] = {'value': 1}
+    say(controller, CORE_OPENERS['GAD-7', 7], 'assistant')
+    prompt = controller.instructions()
+    assert '不要重复追问或反问确认“担心可怕的事情会发生”' in prompt
+    assert CORE_OPENERS['PHQ-9', 2] in prompt and CORE_OPENERS['PHQ-9', 1] not in prompt
+    assert '下一项只了解' not in prompt and '再问当前条目' not in prompt
+    assert '有一点' in prompt and '偶尔' in prompt and '温和澄清' in prompt
+    assert controller.question_key == 'GAD-7:7' and 'GAD-7:7' not in controller.answers
+
+
+def test_last_spoken_question_returns_to_companionship_only_after_clear_frequency():
+    controller = core_controller('PHQ-9', 9)
+    controller.user_invited_questions = True
+    controller.answers = {f'PHQ-9:{i}': {'value': 0} for i in range(1, 9)}
+    say(controller, CORE_OPENERS['PHQ-9', 9], 'assistant')
+    prompt = controller.instructions()
+    assert '最后一项' in prompt and '明确频率' in prompt and '回到日常陪伴' in prompt
+    assert '温和澄清一次' in prompt and '优先安全关怀' in prompt
+    assert all(text not in prompt for text in ('下一项只了解', '本轮依次了解多个', CORE_OPENERS['PHQ-9', 9]))
+    say(controller, '没有。')
+    assert controller.stage == 'complete'
+
+
 @pytest.mark.parametrize('scale,index', CORE_OPENERS)
 @pytest.mark.parametrize('value', range(4))
 def test_supportive_question_preserves_item_frequency_and_safety(scale, index, value):
@@ -371,3 +411,24 @@ def test_explicit_standard_frequency_avoids_guessing(reply,score):
 def test_spoken_frequency_rejects_emotion_only_and_uncertain(reply):
     from app.voice.screening import frequency_answer
     assert frequency_answer(reply,OPTIONS,'最近两周大概有几天心情低落？') is None
+
+
+@pytest.mark.parametrize('answer,score',[
+    ('一半吧，一半的天数。',2),('一半的天数',2),('一半天数',2),('一半的日子',2),
+    ('大概一半的天数',2),('差不多一半的天数',2),('一半吧',2),
+    ('没有没有。',0),('真没有',0),('确实没有',0),('并没有',0),('并没有这样',0),
+    ('半天',None),('可能一半吧',None),('一半的天数？',None),('不到一半的天数',None)])
+def test_spoken_half_days_and_repeated_negation(answer,score):
+    from app.voice.screening import explicit_frequency,frequency_answer
+    assert frequency_answer(answer,OPTIONS,'最近两周大概有几天睡不踏实？')==score
+    if score is not None:assert explicit_frequency(answer,OPTIONS)==score
+
+
+@pytest.mark.parametrize('answer',['不会。','不会呀','不会的','完全不会','并没有','并没有这样'])
+def test_motor_and_self_criticism_denials_bind_correctly(answer):
+    from app.voice.screening import frequency_answer
+    q6='最近两周里，你会不会经常觉得自责、对自己失望？'
+    q8='那最近两周里，会不会觉得自己说话、动作变慢，或者忍不住坐立不安、静不下来呢？'
+    assert question_item(q8,'PHQ-9',preferred_index=6)==8
+    for q in (q6,q8):assert frequency_answer(answer,OPTIONS,q)==0
+    assert frequency_answer(answer,OPTIONS,'难道你不是没有这样的情况吗？') is None

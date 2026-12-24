@@ -1,31 +1,98 @@
 'use client';
-import type {CollectionSaveReceipt,VoiceConfig,RecordingReceipt,VoiceDiagnostics,ScreeningStatus,VoiceEvent,AudioDelta} from '@/lib/care-types';
+import type {VoiceConfig,VoiceEvent,AudioDelta} from '@/lib/care-types';
 
-import Link from 'next/link';
-import {useCallback,useEffect,useRef,useState} from 'react';
+import {useCallback,useEffect,useEffectEvent,useLayoutEffect,useRef,useState} from 'react';
+import {useRouter} from 'next/navigation';
+import {saveOnNavigation,waitForVoiceSave} from './care-voice-save';
+import {useCareAccount} from './care-account';
+import {EndConversation,useFinalizing} from './care-finalize';
 import CareShell,{ErrorBox} from '@/components/care-shell';
 import {api,Data,date} from '@/lib/care-api';
 
 type Line={message_id:string;role:string;text:string;final:boolean;interrupted?:boolean;occurred_at?:string};
-const names:Record<string,string>={idle:'准备就绪',connecting:'正在连接',listening:'正在倾听',muted:'收音已暂停',playing:'助手正在回复',interrupted:'已打断，继续倾听',ending:'正在结束并保存',ended:'本次对话已结束',error:'连接需要处理'};
-const screeningLabels:Record<string,string>={companionship:'先倾听与交流',waiting_context:'正在留意合适时机',checking_in:'先关心你此刻的感受',reviewing:'正在梳理刚才的对话',collecting:'结合对话继续梳理',complete:'这一部分已经聊完',paused:'已暂停',declined:'已停止',urgent:'安全关怀优先'};
-const screeningErrors:Record<string,string>={context_detector_timeout:'后台判断超时，暂未开始梳理；可以继续聊，之后会再试。',context_detector_authentication_failed:'后台判断服务认证失败，暂未开始梳理。',context_detector_transport_unavailable:'后台判断服务暂时连不上，暂未开始梳理；可以继续聊，之后会再试。',context_detector_provider_error:'后台判断服务返回错误，暂未开始梳理；可以继续聊，之后会再试。',context_detector_invalid_output:'后台判断结果未通过核验，暂未开始梳理；可以继续聊，之后会再试。'};
+type ActiveSession = {recording_session_id:number|null; messages:Line[]; saving:boolean};
+type AnalysisProgress={automatic_status?:string|null;phase_message:string;progress_pct:number};
+const names:Record<string,string> = {
+  idle:'准备就绪', connecting:'正在连接', listening:'正在倾听', playing:'助手正在回复',
+  paused:'对话已暂停', ending:'正在暂存', ended:'可以继续对话', error:'连接已断开',
+};
+// A navigation can happen during the microphone permission prompt, before
+// the server has created the open session. Keep only a tab-local start intent.
+let interruptedStart:string|null=null;
+const savedMessage = '本轮对话已保存，可点击“继续对话”恢复收音。';
+
+// CareShell provides the finalizer to its children.
+function TriggerScaleButton({disabled,onClick}:{disabled:boolean;onClick:()=>void}){
+  const finalizing=useFinalizing();
+  return <button type="button" className="care-btn secondary voice-trigger-scale"
+    disabled={disabled||finalizing} onClick={onClick}>量表评估</button>;
+}
 
 export default function CareVoice(){
+  const router=useRouter();
+  const account=useCareAccount();
+  const [activeSessionId,setActiveSessionId]=useState<number|null>(null);
+  const pausedRef=useRef(false);
+  const elapsedBeforePauseMs=useRef(0);
+  const dirty=useRef(true);
+  const hidden=useRef(false);
+  const reconnectOnClose=useRef(false);
+  const pendingScaleTriggerRef=useRef(false);
+  const reconnectForScale=useRef(false);
+  const autosaving=useRef(false);
+  const [savingActive,setSavingActive]=useState(false);
+  const recovery=useRef<AbortController|null>(null);
+  const [checkpoint,setCheckpoint]=useState<{percent:number;message:string}|null>(null);
+  const [started,setStarted]=useState(false);
+  const [autoResume,setAutoResume]=useState(false);
+  const clearProgress=useRef<ReturnType<typeof setTimeout>|null>(null);
+  const audioGesture=useRef<AbortController|null>(null);
+  const resuming=useRef(false);
   const [config,setConfig]=useState<VoiceConfig|null>(null),[state,setState]=useState('idle'),[error,setError]=useState<unknown>(null);
-  const [lines,setLines]=useState<Line[]>([]),[level,setLevel]=useState(0),[muted,setMuted]=useState(false);
-  const [recording,setRecording]=useState<RecordingReceipt|null>(null),[notice,setNotice]=useState('点击开始后，浏览器会请求麦克风权限。');
-  const [debug,setDebug]=useState<VoiceDiagnostics|null>(null);
-  const [screening,setScreening]=useState<ScreeningStatus|null>(null);
-  const [savedProgress,setSavedProgress]=useState<CollectionSaveReceipt|null>(null),[savePending,setSavePending]=useState(false);
-  const [stalled,setStalled]=useState(false);
+  const [lines,setLines]=useState<Line[]>([]),[level,setLevel]=useState(0);
+  const transcriptList=useRef<HTMLDivElement>(null);
+  const followLatest=useRef(true);
+  const lastScrollTop=useRef(0);
+  const firstTranscript=useRef(true);
+
+  function trackTranscriptScroll(){
+    const list=transcriptList.current;
+    if(!list)return;
+    const nearBottom=list.scrollHeight-list.clientHeight-list.scrollTop<=120;
+    // Smooth scrolling can still be far from its target when another delta arrives.
+    if(nearBottom||list.scrollTop<lastScrollTop.current)followLatest.current=nearBottom;
+    lastScrollTop.current=list.scrollTop;
+  }
+
+  useLayoutEffect(()=>{
+    const list=transcriptList.current;
+    if(!list)return;
+    if(!lines.length){
+      firstTranscript.current=true;
+      followLatest.current=true;
+      lastScrollTop.current=0;
+      return;
+    }
+    if(!followLatest.current)return;
+    const instant=firstTranscript.current||window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    firstTranscript.current=false;
+    list.scrollTo({top:list.scrollHeight,behavior:instant?'instant':'smooth'});
+    lastScrollTop.current=list.scrollTop;
+  },[lines]);
+
+  const [notice,setNotice]=useState('首次开始时，请允许浏览器使用麦克风。');
+  const [remaining,setRemaining]=useState(20);
+  const [saving,setSaving]=useState<'idle'|'saving'|'saved'|'pending'>('idle');
+  const [restoring,setRestoring]=useState(true);
+  const activity=useRef(0);
+  const mounted=useRef(false);
   const [voice,setVoice]=useState('');
   const [speed,setSpeed]=useState(0);
   const socket=useRef<WebSocket|null>(null),context=useRef<AudioContext|null>(null),media=useRef<MediaStream|null>(null);
-  const capture=useRef<AudioWorkletNode|null>(null),ready=useRef(false),micMuted=useRef(false),stopping=useRef(false);
+  const capture=useRef<AudioWorkletNode|null>(null),ready=useRef(false),stopping=useRef(false);
   const nodes=useRef(new Map<AudioBufferSourceNode,string>()),audioDone=useRef(new Set<string>()),blocked=useRef(new Set<string>());
   const nextAudio=useRef(0),lastMeter=useRef(0),currentAudio=useRef('');
-  const replyWait=useRef(0),watchdog=useRef<ReturnType<typeof setInterval>|null>(null),reconnecting=useRef(false);
+  const watchdog=useRef<ReturnType<typeof setInterval>|null>(null);
   const finishAfterPlayback=useRef(false);
   const speech=useRef({active:false,lastVoice:0,started:0});
 
@@ -37,15 +104,329 @@ export default function CareVoice(){
   },[]);
   const releaseAudio=useCallback(()=>{
     if(watchdog.current){clearInterval(watchdog.current);watchdog.current=null;}
+    audioGesture.current?.abort();
     ready.current=false;media.current?.getTracks().forEach(t=>t.stop());media.current=null;
     capture.current?.disconnect();capture.current=null;clearPlayback();
     if(context.current){void context.current.close().catch(()=>{});context.current=null;}
   },[clearPlayback]);
-  useEffect(()=>{let active=true;api<VoiceConfig>('robot-voice/config').then(v=>{if(active){setConfig(v);setVoice(v.default_voice||'');setSpeed(v.default_speed??0);}}).catch(e=>{if(active)setError(e);});return()=>{active=false;socket.current?.close();releaseAudio();};},[releaseAudio]);
-  function interrupt(){clearPlayback();send({type:'interrupt'});setState('interrupted');setNotice('旧回复已停止，可以继续说。');}
+  function markActivity(){
+    if(pausedRef.current||hidden.current||stopping.current)return;
+    dirty.current=true;
+    activity.current=Date.now();
+    elapsedBeforePauseMs.current=0;
+  }
+  function setCapture(enabled:boolean){
+    capture.current?.port.postMessage('reset');
+    media.current?.getAudioTracks().forEach(track=>{track.enabled=enabled;});
+    if(!enabled){speech.current.active=false;setLevel(0);}
+  }
+  function beginSave(){
+    if(autosaving.current)return;
+    if(clearProgress.current)clearTimeout(clearProgress.current);
+    autosaving.current=true;
+    setSavingActive(true);
+    setCapture(false);
+    setCheckpoint({percent:0,message:'正在自动保存对话记录…'});
+    setNotice('正在自动保存对话记录…');
+  }
+  const waitForAnalysis=useCallback(async(sid:number,signal:AbortSignal)=>{
+    const deadline=Date.now()+35*60*1000;
+    let waiting=false;
+    try{
+      while(!signal.aborted){
+        const info=await api<AnalysisProgress>('robot-voice/sega/sessions/'+sid,{
+          signal:AbortSignal.any([signal,AbortSignal.timeout(15000)]),
+        });
+        if(signal.aborted)return;
+        if(!['awaiting_sentiment','pending','running'].includes(info.automatic_status??'')){
+          if(waiting){
+            setCheckpoint({percent:100,message:info.phase_message||'分析完成'});
+            await new Promise(resolve=>setTimeout(resolve,550));
+          }
+          return;
+        }
+        if(Date.now()>=deadline)throw Error('分析仍在进行，请稍后继续对话。');
+        waiting=true;
+        setSavingActive(true);
+        setNotice('对话已保存，正在分析，请稍候。');
+        setCheckpoint({percent:info.progress_pct,message:info.phase_message});
+        await new Promise(resolve=>setTimeout(resolve,900));
+      }
+    }finally{
+      if(!signal.aborted){setSavingActive(false);setCheckpoint(null);}
+    }
+  },[]);
+  const visibilityChanged=useEffectEvent(()=>{
+    if(pausedRef.current)return;
+    if(document.hidden){
+      if(stopping.current)return;
+      hidden.current=true;
+      if(ready.current){
+        clearPlayback();
+        finishAfterPlayback.current=false;
+        send({type:'mute'});
+        if(!autosaving.current){beginSave();send({type:'checkpoint'});}
+      }
+    }else if(hidden.current){
+      hidden.current=false;
+      if(autosaving.current)return;
+      if(ready.current&&socket.current?.readyState===WebSocket.OPEN){
+        setCapture(true);
+        send({type:'unmute'});
+        setState('listening');
+        setNotice('已恢复对话，请继续说。');
+        if(context.current?.state==='suspended')void context.current.resume();
+      }else if(!restoring&&(started||activeSessionId!==null)){
+        if(!socket.current||socket.current.readyState>=WebSocket.CLOSING){
+          if(socket.current)reconnectOnClose.current=true;
+          else setAutoResume(true);
+        }else if(stopping.current)reconnectOnClose.current=true;
+      }
+    }
+  });
+  const restart=useEffectEvent(async()=>{
+    if(document.hidden){hidden.current=true;return;}
+    if(state==='idle'||reconnectForScale.current||pendingScaleTriggerRef.current){await start(true);return;}
+    // On return from a background disconnect the server may still be draining.
+    // Re-read the same open stream and its missing final transcript before resuming.
+    pausedRef.current=true;
+    stopping.current=false;
+    await resume();
+  });
+  useEffect(()=>{
+    if(!restoring&&autoResume&&config?.enabled){
+      const timer=setTimeout(()=>{setAutoResume(false);void restart();},0);
+      return ()=>clearTimeout(timer);
+    }
+  },[autoResume,restoring,config?.enabled]);
+  useEffect(()=>{
+    mounted.current=true;
+    const abort=new AbortController();
+    const restore=async()=>{
+      const options={signal:abort.signal};
+      const cfg=await api<VoiceConfig>('robot-voice/config',options);
+      if(abort.signal.aborted)return;
+      setConfig(cfg);
+      setVoice(cfg.default_voice||'');
+      setSpeed(cfg.default_speed??0);
+      setRemaining(cfg.silence_seconds??20);
+      await waitForVoiceSave();
+      if(abort.signal.aborted)return;
+      // A fast navigation back may race the previous socket's final ASR drain.
+      for(let attempt=0;attempt<20;attempt++){
+        const current=await api<ActiveSession>('robot-voice/session/active',options);
+        if(abort.signal.aborted)return;
+        setActiveSessionId(current.recording_session_id);
+        setLines(current.messages);
+        if(!current.saving){
+          setSaving('idle');
+          const pendingStart=interruptedStart===account;
+          interruptedStart=null;
+          if(current.recording_session_id!==null||pendingStart){
+            setStarted(true);
+            if(current.recording_session_id!==null){
+              await waitForAnalysis(current.recording_session_id,abort.signal);
+              if(abort.signal.aborted)return;
+            }
+            dirty.current=current.recording_session_id===null;
+            setNotice('正在恢复本轮对话…');
+            setAutoResume(true);
+          }
+          return;
+        }
+        setSaving('saving');
+        setNotice('正在同步上一段语音…');
+        await new Promise(resolve=>setTimeout(resolve,500));
+        if(abort.signal.aborted)return;
+      }
+      setSaving('pending');
+      setNotice('另一处语音尚未停止或正在保存，请稍后再开始。');
+    };
+    void restore().catch(e=>{
+      if(!abort.signal.aborted){setError(e);setState('error');}
+    })
+      .finally(()=>{if(!abort.signal.aborted)setRestoring(false);});
+    function saveStream(){
+      pendingScaleTriggerRef.current=false;
+      reconnectForScale.current=false;
+      reconnectOnClose.current=false;
+      setAutoResume(false);
+      pausedRef.current=false;
+      if(!socket.current){
+        if(context.current){releaseAudio();setState('idle');}
+        return;
+      }
+      if(stopping.current)return;
+      stopping.current=true;
+      ready.current=false;
+      releaseAudio();
+      setLevel(0);
+      setState('ending');
+      setSaving('saving');
+      setNotice('正在自动保存对话记录…');
+      if(socket.current.readyState===WebSocket.OPEN)send({type:'finish'});
+      else socket.current.close();
+    }
+    const hide=()=>visibilityChanged();
+    document.addEventListener('visibilitychange',hide);
+    window.addEventListener('care-voice-stop',saveStream);
+    return ()=>{
+      mounted.current=false;
+      abort.abort();
+      recovery.current?.abort();
+      document.removeEventListener('visibilitychange',hide);
+      window.removeEventListener('care-voice-stop',saveStream);
+      const ws=socket.current;
+      if(!stopping.current&&context.current&&!ready.current)interruptedStart=account;
+      socket.current=null;
+      if(clearProgress.current)clearTimeout(clearProgress.current);
+      if(ws?.readyState===WebSocket.OPEN&&!stopping.current)saveOnNavigation(ws);
+      else ws?.close();
+      releaseAudio();
+    };
+  },[account,releaseAudio,waitForAnalysis]);
+
+  function sendScaleTrigger(){
+    pendingScaleTriggerRef.current=false;
+    beginSave();
+    send({type:'trigger_scale'});
+  }
+
+  function triggerScale(){
+    if(!canTriggerScale||autosaving.current)return;
+    if(nodes.current.size||state==='playing'){
+      clearPlayback();
+      finishAfterPlayback.current=false;
+      send({type:'interrupt'});
+    }
+    pausedRef.current=false;
+    elapsedBeforePauseMs.current=0;
+    if(socket.current?.readyState===WebSocket.OPEN&&ready.current){
+      if(context.current?.state==='suspended')void context.current.resume();
+      sendScaleTrigger();
+      return;
+    }
+    pendingScaleTriggerRef.current=true;
+    if(socket.current){
+      // onclose owns cleanup while an old connection is still draining.
+      reconnectOnClose.current=true;
+      setState('connecting');
+      socket.current.close();
+    }else void start(true);
+  }
+
+  function pause(){
+    if(pausedRef.current||stopping.current||!ready.current)return;
+    if(autosaving.current)return;
+    pausedRef.current=true;
+    const limit=config?.silence_seconds??20;
+    elapsedBeforePauseMs.current=dirty.current?Math.max(0,Date.now()-activity.current):0;
+    setRemaining(Math.max(0,limit-Math.floor(elapsedBeforePauseMs.current/1000)));
+    setCapture(false);
+    finishAfterPlayback.current=false;
+    if(nodes.current.size||state==='playing'){
+      clearPlayback();
+      send({type:'interrupt'});
+    }
+    send({type:'mute'});
+    setState('paused');
+    setNotice('已暂停收音，点击“继续对话”可接着聊。');
+  }
+
+  async function resume(){
+    if(!pausedRef.current||resuming.current)return;
+    resuming.current=true;
+    try{
+      const ws=socket.current;
+      if(ws?.readyState===WebSocket.OPEN&&context.current){
+        if(context.current.state==='suspended')await context.current.resume();
+        if(!mounted.current||!pausedRef.current)return;
+        if(socket.current===ws&&ws.readyState===WebSocket.OPEN){
+          setCapture(true);
+          pausedRef.current=false;
+          activity.current=Date.now()-elapsedBeforePauseMs.current;
+          send({type:'unmute'});
+          setState('listening');
+          setNotice('已恢复对话，请继续说。');
+          return;
+        }
+      }
+      // An expired connection may still be flushing the last ASR segment.
+      socket.current=null;
+      releaseAudio();
+      setState('connecting');
+      setNotice('正在恢复本轮对话…');
+      for(let attempt=0;attempt<30;attempt++){
+        const current=await api<ActiveSession>('robot-voice/session/active',{signal:AbortSignal.timeout(10000)});
+        if(!mounted.current||!pausedRef.current)return;
+        if(!current.saving){
+          if(!current.recording_session_id){
+            setLines([]);
+            setActiveSessionId(null);
+            setStarted(false);
+            pausedRef.current=false;
+            setState('idle');
+            setNotice('本轮对话已结束，可开始新的对话。');
+            return;
+          }
+          setActiveSessionId(current.recording_session_id);
+          setLines(current.messages);
+          const request=new AbortController();
+          recovery.current=request;
+          await waitForAnalysis(current.recording_session_id,request.signal);
+          if(request.signal.aborted||!mounted.current||!pausedRef.current)return;
+          if(document.hidden){
+            hidden.current=true;
+            pausedRef.current=false;
+            setState('ended');
+            return;
+          }
+          pausedRef.current=false;
+          await start(true);
+          return;
+        }
+        await new Promise(resolve=>setTimeout(resolve,500));
+      }
+      throw Error('上一段语音仍在同步。');
+    }catch{
+      if(mounted.current&&pausedRef.current){
+        setState('paused');
+        setNotice('暂时未能恢复，请稍后再次点击“继续对话”。');
+      }
+    }finally{resuming.current=false;}
+  }
+
+  function viewReport(sid:number){
+    const ws=socket.current;
+    socket.current=null;
+    ws?.close();
+    releaseAudio();
+    pausedRef.current=false;
+    stopping.current=false;
+    setLines([]);
+    setStarted(false);
+    setCheckpoint(null);
+    setAutoResume(false);
+    setActiveSessionId(null);
+    setSaving('idle');
+    setState('idle');
+    setLevel(0);
+    setError(null);
+    setNotice('点击“开始对话”开启新的对话。');
+    router.push('/robot-care/report?period=session&session='+sid);
+  }
+
   function finish(){
-    stopping.current=true;ready.current=false;media.current?.getTracks().forEach(t=>t.stop());clearPlayback();setLevel(0);setState('ending');
-    setNotice('正在结束语音并保存最终文字，请稍候。');send({type:'finish'});
+    if(pausedRef.current)return;
+    if(stopping.current)return;
+    stopping.current=true;
+    ready.current=false;
+    releaseAudio();
+    setLevel(0);
+    setState('ending');
+    setSaving('saving');
+    setNotice('正在自动保存对话记录…');
+    send({type:'finish'});
   }
   function playAudio(event:AudioDelta){
     const ctx=context.current,id=String(event.message_id||'');if(!ctx||blocked.current.has(id)||stopping.current)return;
@@ -53,104 +434,278 @@ export default function CareVoice(){
     const pcm=new DataView(Uint8Array.from(binary,c=>c.charCodeAt(0)).buffer),buffer=ctx.createBuffer(1,binary.length/2,24000);
     const samples=buffer.getChannelData(0);for(let i=0;i<samples.length;i++)samples[i]=pcm.getInt16(i*2,true)/32768;
     const begin=Math.max(ctx.currentTime+.025,nextAudio.current);
-    if(begin-ctx.currentTime>30){interrupt();setNotice('回复较长，已停止播放。可以继续提问。');return;}
+    if(begin-ctx.currentTime>30){clearPlayback();send({type:'interrupt'});setState('listening');return;}
     const node=ctx.createBufferSource();node.buffer=buffer;node.connect(ctx.destination);nodes.current.set(node,id);currentAudio.current=id;
-    node.onended=()=>{nodes.current.delete(node);if(![...nodes.current.values()].includes(id)&&audioDone.current.has(id)){send({type:'playback',state:'completed',message_id:id});if(!stopping.current)setState(micMuted.current?'muted':'listening');}if(finishAfterPlayback.current&&nodes.current.size===0){finishAfterPlayback.current=false;finish();}};
+    node.onended=()=>{markActivity();nodes.current.delete(node);if(![...nodes.current.values()].includes(id)&&audioDone.current.has(id)){send({type:'playback',state:'completed',message_id:id});if(!stopping.current)setState('listening');}if(finishAfterPlayback.current&&nodes.current.size===0){finishAfterPlayback.current=false;finish();}};
     node.start(begin);nextAudio.current=begin+buffer.duration;setState('playing');send({type:'playback',state:'playing',message_id:id});
   }
   function receive(event:VoiceEvent){
-    if(event.type==='screening.saved'){setSavedProgress(old=>!old||event.version>=old.version?event:old);setSavePending(event.pending_answers>0);return;}
-    if(event.type==='screening.save_pending'){setSavePending(true);return;}
-    if(event.type==='screening.result_failed'){setError(new Error(event.message));return;}
-    if(event.type==='dialogue.finished'){if(nodes.current.size>0)finishAfterPlayback.current=true;else finish();return;}
-    if(event.type==='session.ready'){ready.current=true;send({type:'unmute'});setState('listening');setNotice('已连接，可以直接说话；说话时插话可打断助手。');}
-    else if(event.type==='transcript.delta'||event.type==='transcript.final'){
-      if(event.role==='user'&&event.type==='transcript.final'){speech.current.active=false;replyWait.current=Date.now();setStalled(false);}
-      if(event.role==='assistant'){replyWait.current=0;setStalled(false);}
-      setLines(old=>{const line={...event,final:event.type==='transcript.final'} as Line;const index=old.findIndex(v=>v.message_id===line.message_id);return index<0?[...old,line]:old.map((v,i)=>i===index?line:v);});
-    }else if(event.type==='audio.delta'){replyWait.current=0;setStalled(false);playAudio(event);}
-    else if(event.type==='audio.done'){audioDone.current.add(event.message_id);if(![...nodes.current.values()].includes(event.message_id))send({type:'playback',state:'completed',message_id:event.message_id});}
-    else if(event.type==='playback.clear'){finishAfterPlayback.current=false;clearPlayback();if(!stopping.current)setState(micMuted.current?'muted':'listening');}
-    else if(event.type==='records.saved'){setRecording(event);setNotice('本次原话与采集进度已保存，可查看历史和报告。');}
-    else if(event.type==='records.pending'){setRecording(event);setNotice('文字记录待保存，可在结束后点击重试保存。');}
-    else if(event.type==='records.error'){setRecording(event);setError(new Error(event.message));setNotice('保存状态需要处理，请保留当前页面的文字。');}
-    else if(event.type==='screening.status'){setScreening(event);}
-    else if(event.type==='status'){setNotice(event.message||'');}
-    else if(event.type==='error'){setError(new Error(event.message||'语音连接异常，请稍后重试。'));setState('error');ready.current=false;media.current?.getTracks().forEach(t=>t.stop());}
+    if((event.type==='records.saved'||event.type==='screening.saved')&&event.recording_session_id){
+      setActiveSessionId(event.recording_session_id);
+    }
+    if(event.type==='status'&&event.in_place){
+      if(!stopping.current)beginSave();
+      return;
+    }
+    if(event.type==='save.progress'){
+      if(!stopping.current){
+        if(!autosaving.current)beginSave();
+        if(event.percent===15||event.percent===45||event.percent===80)setNotice('对话已保存，分析结束后将自动恢复收音。');
+        setCheckpoint({percent:event.percent,message:event.message});
+      }
+      return;
+    }
+    if((event.type==='records.saved'||event.type==='records.pending'||event.type==='records.error')&&event.in_place){
+      if(stopping.current)return;
+      const saved=event.type==='records.saved';
+      if(saved&&event.reconnect){
+        reconnectOnClose.current=true;
+        reconnectForScale.current=!!event.manual_scale;
+        dirty.current=!!event.dirty;
+        elapsedBeforePauseMs.current=0;
+        setState('connecting');
+        setNotice(event.manual_scale?'已自动保存，正在恢复量表问答…':'分析完成，正在恢复语音连接…');
+        return;
+      }
+      autosaving.current=false;
+      setSavingActive(false);
+      dirty.current=!saved||!!event.dirty;
+      elapsedBeforePauseMs.current=0;
+      activity.current=Date.now();
+      setRemaining(config?.silence_seconds??20);
+      setCheckpoint(old=>saved?(old?.percent===100?old:{percent:100,message:'自动保存完成'}):null);
+      clearProgress.current=setTimeout(()=>setCheckpoint(null),1200);
+      if(!pausedRef.current&&!hidden.current){
+        setCapture(true);
+        send({type:'unmute'});
+        setState('listening');
+      }
+      if(!pausedRef.current)setNotice(saved?(event.manual_scale?'已自动保存，请听量表问题。':'已自动保存，请继续说话。'):
+        event.message||'暂未确认保存，稍后将自动重试。');
+      return;
+    }
+    if((pausedRef.current||hidden.current||autosaving.current)&&
+        ['audio.delta','audio.done','dialogue.finished','playback.clear'].includes(event.type))return;
+    if(pausedRef.current&&event.type!=='transcript.delta'&&event.type!=='transcript.final')return;
+    if(event.type==='dialogue.finished'){
+      if(nodes.current.size>0)finishAfterPlayback.current=true;
+      else finish();
+    }else if(event.type==='session.ready'){
+      if(stopping.current)return;
+      ready.current=true;
+      if(event.recording_session_id)setActiveSessionId(event.recording_session_id);
+      activity.current=Date.now()-elapsedBeforePauseMs.current;
+      reconnectForScale.current=false;
+      if(pendingScaleTriggerRef.current){
+        setState('listening');
+        sendScaleTrigger();
+        return;
+      }
+      if(document.hidden){hidden.current=true;setCapture(false);send({type:'mute'});}
+      else send({type:'unmute'});
+      setState('listening');
+      setNotice(event.resumed?'已恢复对话，请继续说。':'我在听。想插话时，直接开口就好。');
+    }else if(event.type==='transcript.delta'||event.type==='transcript.final'){
+      if(event.text.trim())markActivity();
+      if(event.role==='user'&&event.type==='transcript.final')speech.current.active=false;
+      setLines(old=>{
+        const line={...event,final:event.type==='transcript.final'};
+        const index=old.findIndex(v=>v.message_id===line.message_id);
+        return index<0?[...old,line]:old.map((v,i)=>i===index?line:v);
+      });
+    }else if(event.type==='audio.delta'){
+      markActivity();
+      playAudio(event);
+    }else if(event.type==='audio.done'){
+      audioDone.current.add(event.message_id);
+      if(![...nodes.current.values()].includes(event.message_id))send({type:'playback',state:'completed',message_id:event.message_id});
+    }else if(event.type==='playback.clear'){
+      finishAfterPlayback.current=false;
+      clearPlayback();
+      if(!stopping.current)setState('listening');
+    }else if(event.type==='records.saved'){
+      setSaving('saved');
+      setNotice(config?.demo_mode?'演示记录已保存。':savedMessage);
+    }else if(event.type==='records.pending'||event.type==='records.error'){
+      setSaving('pending');
+      setNotice('保存尚未确认，请保持网络连接，系统会自动重试。');
+      void api<{pending:number}>('robot-voice/retry-records',{method:'POST'}).then(result=>{
+        if(mounted.current&&!result.pending){setSaving('saved');setNotice(savedMessage);}
+      }).catch(()=>{if(mounted.current)setNotice('保存尚未确认，请检查连接后再继续。');});
+    }else if(event.type==='screening.result_failed'||event.type==='screening.save_pending'){
+      setNotice(event.message);
+    }else if(event.type==='status'){
+      if(hidden.current&&event.state==='time_limit')reconnectOnClose.current=true;
+      if(['saving','silence_timeout','time_limit'].includes(event.state)){
+        stopping.current=true;
+        releaseAudio();
+        setLevel(0);
+        setState('ending');
+        setSaving('saving');
+      }
+      setNotice(event.message);
+    }else if(event.type==='error'){
+      setError(new Error(event.message||'连接中断，请稍后重试。'));
+      setState('error');
+      releaseAudio();
+    }
   }
-  async function start(){
-    setDebug(null);setSavedProgress(null);setSavePending(false);
-    socket.current?.close();socket.current=null;
-    releaseAudio();setError(null);setLines([]);setRecording(null);setMuted(false);micMuted.current=false;stopping.current=false;
-    blocked.current.clear();audioDone.current.clear();currentAudio.current='';finishAfterPlayback.current=false;replyWait.current=0;setStalled(false);setScreening(null);speech.current={active:false,lastVoice:0,started:0};setState('connecting');setNotice('正在准备音频环境…');
+
+  async function start(reconnecting=false){
+    if(socket.current||restoring||context.current)return;
+    setStarted(true);
+    reconnectOnClose.current=false;
+    if(!reconnecting){elapsedBeforePauseMs.current=0;dirty.current=true;}
+    autosaving.current=false;
+    setSavingActive(false);
+    setCheckpoint(null);
+    releaseAudio();
+    setError(null);
+    setSaving('idle');
+    stopping.current=false;
+    blocked.current.clear();
+    audioDone.current.clear();
+    currentAudio.current='';
+    finishAfterPlayback.current=false;
+    speech.current={active:false,lastVoice:0,started:0};
+    setState('connecting');
+    setRemaining(Math.max(0,(config?.silence_seconds??20)-Math.floor(elapsedBeforePauseMs.current/1000)));
+    setNotice('正在准备音频环境…');
     try{
       if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)throw Error('当前页面无法使用麦克风，请使用本机 localhost 页面或 HTTPS。');
       const token=localStorage.getItem('access_token');if(!token)throw Error('请先登录再开始语音。');
-      const ctx=new AudioContext({latencyHint:'interactive'});context.current=ctx;await ctx.resume();
+      const ctx=new AudioContext({latencyHint:'interactive'});
+      context.current=ctx;
+      if(ctx.state==='suspended'){
+        const gesture=new AbortController();
+        audioGesture.current=gesture;
+        const unlock=()=>{void ctx.resume().then(()=>gesture.abort()).catch(()=>{});};
+        window.addEventListener('pointerdown',unlock,{signal:gesture.signal});
+        window.addEventListener('keydown',unlock,{signal:gesture.signal});
+        setNotice('如浏览器限制自动播放，请点击页面或按任意键恢复语音。');
+        await ctx.resume();
+        gesture.abort();
+        if(!mounted.current||context.current!==ctx)return;
+      }
       setNotice('正在请求麦克风权限；如果浏览器弹窗询问，请选择允许。');
-      const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});media.current=stream;
+      const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});
+      if(!mounted.current||context.current!==ctx){stream.getTracks().forEach(track=>track.stop());return;}
+      media.current=stream;
       setNotice('麦克风已就绪，正在初始化音频…');
       await ctx.audioWorklet.addModule('/audio/pcm-capture.js');
-      const node=new AudioWorkletNode(ctx,'pcm-capture',{numberOfInputs:1,numberOfOutputs:1,channelCount:1});capture.current=node;
+      if(!mounted.current||context.current!==ctx)return;
+      const node=new AudioWorkletNode(ctx,'pcm-capture',{numberOfInputs:1,numberOfOutputs:1,channelCount:1,processorOptions:{vadRms:config?.vad_rms??1480}});capture.current=node;
       const source=ctx.createMediaStreamSource(stream),silent=ctx.createGain();silent.gain.value=0;source.connect(node);node.connect(silent);silent.connect(ctx.destination);
       setNotice('音频已就绪，正在连接语音服务…');
       const ws=new WebSocket(`${location.protocol==='https:'?'wss:':'ws:'}//${location.host}/api/robot-voice/live`);socket.current=ws;
       ws.onopen=()=>{
+        if(socket.current!==ws||stopping.current){ws.close();return;}
         ws.send(JSON.stringify({type:'authenticate',token,device_id:'windows_browser',
           speed,
+          ...(pendingScaleTriggerRef.current?{trigger_scale_on_ready:true}:{}),
+          ...(reconnecting?{remaining_silence_seconds:Math.max(0,(config?.silence_seconds??20)-elapsedBeforePauseMs.current/1000),
+            silence_dirty:dirty.current}:{}),
           ...(voice?{voice}:{})}));
         watchdog.current=setInterval(()=>{
-          if(replyWait.current&&Date.now()-replyWait.current>25000&&!stopping.current){setStalled(true);setNotice('回复等待较久，可先发送当前这句话，或重新连接；已有最终文字会保留。');}
-        },1000);
+          if(!ready.current||pausedRef.current||hidden.current||autosaving.current||stopping.current)return;
+          const limit=config?.silence_seconds??20;
+          setRemaining(dirty.current?Math.max(0,limit-Math.floor((Date.now()-activity.current)/1000)):limit);
+        },250);
       };
-      ws.onmessage=e=>{if(socket.current!==ws)return;try{receive(JSON.parse(e.data));}catch{setError(new Error('收到的语音数据无法处理，请重新开始。'));finish();}};
-      ws.onerror=()=>{if(socket.current!==ws)return;setError(new Error('语音连接未能建立，请检查服务状态后重试。'));setState('error');releaseAudio();};
-      ws.onclose=()=>{if(socket.current!==ws)return;socket.current=null;releaseAudio();setLevel(0);setState(old=>old==='error'?'error':'ended');if(reconnecting.current){reconnecting.current=false;window.setTimeout(()=>void start(),0);}};
+      ws.onmessage=e=>{if(socket.current!==ws)return;try{receive(JSON.parse(e.data));}catch{if(pausedRef.current)return;setError(new Error('收到的语音数据无法处理，请重新开始。'));finish();}};
+      ws.onerror=()=>{if(socket.current!==ws||pausedRef.current||hidden.current||reconnectOnClose.current)return;setError(new Error('语音连接未能建立，请检查服务状态后重试。'));setState('error');releaseAudio();};
+      ws.onclose=()=>{
+        if(socket.current!==ws)return;
+        socket.current=null;
+        releaseAudio();
+        setLevel(0);
+        autosaving.current=false;
+        setSavingActive(false);
+        setCheckpoint(null);
+        if(pausedRef.current)return;
+        if(hidden.current||document.hidden){
+          hidden.current=true;
+          setState('ended');
+          return;
+        }
+        if(reconnectOnClose.current){
+          reconnectOnClose.current=false;
+          setAutoResume(true);
+          return;
+        }
+        setState(old=>old==='error'?'error':'ended');
+      };
       node.port.onmessage=e=>{
-        if(!ready.current||micMuted.current)return;
+        if(!ready.current||pausedRef.current||hidden.current||autosaving.current||socket.current!==ws)return;
         const now=Date.now();
-        if(now-lastMeter.current>100){lastMeter.current=now;setLevel(Math.min(100,e.data.level*500));}
+        if(now-lastMeter.current>100){lastMeter.current=now;setLevel(old=>e.data.speech?Math.min(100,e.data.level*500):old<3?0:old*.35);}
         if(ws.readyState===WebSocket.OPEN){
           if(ws.bufferedAmount>128000){setError(new Error('网络发送拥堵，本次收音已停止。'));finish();return;}
           ws.send(e.data.pcm);
-          if(e.data.level>.015){if(!speech.current.active)speech.current.started=now;speech.current.active=true;speech.current.lastVoice=now;}
+          if(e.data.speech){markActivity();if(!speech.current.active)speech.current.started=now;speech.current.active=true;speech.current.lastVoice=now;}
           if(speech.current.active&&(now-speech.current.lastVoice>2500||now-speech.current.started>30000)){
-            send({type:'commit'});speech.current.active=false;replyWait.current=now;
+            send({type:'commit'});speech.current.active=false;
           }
         }
       };
     }catch(e){releaseAudio();setState('error');setError(e instanceof Error?e:new Error('无法打开麦克风。'));}
   }
-  function toggleMute(){const next=!micMuted.current;micMuted.current=next;setMuted(next);media.current?.getAudioTracks().forEach(t=>{t.enabled=!next;});send({type:next?'mute':'unmute'});setState(next?'muted':'listening');if(next)setLevel(0);}
-  function recover(){const previous=socket.current;if(!previous){void start();return;}reconnecting.current=true;finish();window.setTimeout(()=>{if(socket.current===previous)previous.close();},7000);}
-  async function retrySave(){try{const result=await api('robot-voice/retry-records',{method:'POST'});setNotice(result.pending?'仍有文字等待保存，请稍后重试。':'待保存记录已处理，可在历史中查看。');}catch(e){setError(e);}}
-  async function readDiagnostics(){try{setDebug(await api<VoiceDiagnostics>('robot-voice/diagnostics'));}catch(e){setError(e);}}
-  async function demoStart(){try{setError(null);await api('robot-voice/demo/start',{method:'POST'});setNotice('已排队手动启动演示，等待语音服务确认；结果会标记人工触发。');}catch(e){setError(e);}}
-  async function demoReset(){try{setError(null);await api('robot-voice/demo/reset',{method:'POST'});setScreening(null);setLines([]);setRecording(null);setSavedProgress(null);setSavePending(false);setNotice('新一轮演示已准备好，已有演示记录仍保留。');}catch(e){setError(e);}}
-  const connected=['listening','muted','playing','interrupted'].includes(state),canStart=['idle','ended','error'].includes(state);
-  const speedLabel=Number((1+speed/100).toFixed(2))+' 倍';
-  return <CareShell title="和陪伴助手聊一聊">
-    {Boolean(config?.voices?.length)&&<section className="care-card">
-      <label htmlFor="voice-choice">助手音色</label>
-      <select id="voice-choice" value={voice} disabled={!canStart} onChange={event=>setVoice(event.target.value)}>
-        {config?.voices?.map(option=><option key={option.id} value={option.id}>{option.name}</option>)}
-      </select>
-      <div style={{marginTop:16}}>
-        <label htmlFor="voice-speed">语速</label>
-        <div className="care-actions">
-          <button type="button" className="care-btn secondary" aria-label="放慢语速" disabled={!canStart||speed<=-50} onClick={()=>setSpeed(value=>Math.max(-50,value-10))}>−</button>
+  const canStart=!started&&activeSessionId===null&&!restoring&&state==='idle'&&saving==='idle'&&!error;
+  const disconnected=started&&(state==='ended'||state==='error');
+  const active=state==='listening'||state==='playing';
+  const paused=state==='paused';
+  const canTriggerScale=!!config?.enabled&&!restoring&&!savingActive&&
+    state!=='connecting'&&state!=='ending'&&(started||activeSessionId!==null||active||paused);
+  const canEnd=!restoring&&!savingActive&&state!=='connecting'&&state!=='ending'&&
+    (activeSessionId!==null||lines.length>0||active||paused);
+  return <CareShell title="语音陪伴">
+    <div className="voice-layout">
+      <section className="care-card voice-console">
+        <details className="voice-options">
+          <summary>音色与语速</summary>
+          <label htmlFor="voice-choice">助手音色</label>
+          <select id="voice-choice" value={voice} disabled={!canStart} onChange={event=>setVoice(event.target.value)}>
+            {config?.voices?.map(option=><option key={option.id} value={option.id}>{option.name}</option>)}
+          </select>
+          <label htmlFor="voice-speed">语速 · {Number((1+speed/100).toFixed(2))} 倍</label>
           <input id="voice-speed" type="range" min={-50} max={100} step={1} value={speed} disabled={!canStart}
-            aria-valuetext={speedLabel} style={{flex:1,minWidth:120,maxWidth:320}} onChange={event=>setSpeed(Number(event.target.value))}/>
-          <button type="button" className="care-btn secondary" aria-label="加快语速" disabled={!canStart||speed>=100} onClick={()=>setSpeed(value=>Math.min(100,value+10))}>+</button>
-          <output htmlFor="voice-speed">{speedLabel}</output>
+            onChange={event=>setSpeed(Number(event.target.value))}/>
+        </details>
+        <div className={`voice-orb ${active?'active':''}`} aria-hidden="true">声</div>
+        <h2>{savingActive?'对话处理中':names[state]}</h2>
+        <p className="voice-notice" role="status">{notice}</p>
+        {!savingActive&&(active||paused)&&<>
+          <div className="voice-meter" aria-label="麦克风输入强度"><span style={{width:`${level}%`}}/></div>
+          <p className="care-meta">静默自动保存倒计时 · {remaining} 秒{paused?'（已暂停）':''}</p>
+        </>}
+        {checkpoint&&<div className="voice-checkpoint" role="status">
+          <span>{checkpoint.message} · {checkpoint.percent}%</span>
+          <progress className="voice-save-progress" aria-label="自动保存进度" value={checkpoint.percent} max={100}/>
+        </div>}
+        {saving!=='idle'&&<progress className="voice-save-progress" aria-label="对话暂存进度" max={100}
+          value={saving==='saved'?100:undefined}/>}
+        <div className="voice-controls">
+          <button className="care-btn" disabled={!canStart||!config?.enabled}
+            onClick={()=>void start()}>开始对话</button>
+          <button className="care-btn secondary" disabled={(!active&&!paused&&!disconnected)||savingActive}
+            onClick={()=>paused?void resume():disconnected?void start(true):pause()}>{paused||disconnected?'继续对话':'暂停对话'}</button>
+          <EndConversation disabled={!canEnd} view={viewReport} expectedSid={activeSessionId} isTest={config?.is_test}/>
+          <TriggerScaleButton disabled={!canTriggerScale} onClick={triggerScale}/>
         </div>
-      </div>
-    </section>}
-    {config?.demo_mode&&<section className="care-card" data-testid="short-collection-demo"><h2>快速采集演示 · 3项自定义指标</h2><p>先说一句自己的近况，例如“最近心情有点低落，做事情没什么兴致”。助手随后简短询问三项近两周情况。可直接回答“有时”“经常这样”“较少”；明确频率会直接计入对应条目，含糊时再补充。</p><p>已确认 {screening?.demo_progress?.answered??0}/3 项{screening?.demo_progress?.total!=null&&<strong data-testid="demo-live-total"> · 演示指标合计 {screening.demo_progress.total}/12</strong>}</p><p className="care-meta">本轮关联任务的累计进度；对话中自动保存，结束时完整归档。不作为完整 PHQ-9／GAD-7 总分。</p>{screening?.trigger_origin==='manual_demo'&&<p className="care-notice">本轮为人工触发演示，未声称由模型自动判定。</p>}<div className="care-actions"><button className="care-btn secondary" disabled={!connected||!lines.some(l=>l.role==='user'&&l.final)||!['companionship','waiting_context'].includes(screening?.stage||'companionship')} onClick={demoStart}>手动启动演示（留痕）</button><button className="care-btn secondary" disabled={!canStart} onClick={demoReset}>准备新一轮演示</button><Link className="care-btn secondary" href="/robot-care/assessments">查看演示采集与分数</Link></div></section>}
-    <div className="voice-layout"><section className="care-card voice-console"><div className={`voice-orb ${connected?'active':''}`} aria-hidden="true">声</div><h2>{names[state]||state}</h2><p className="voice-notice" role="status">{notice}</p>{config?.conditional_collection_enabled&&<div className={`voice-screening-state ${screening?.stage==='collecting'?'active':''}`} role="status"><span className="voice-screening-dot" aria-hidden="true"/><div><strong>{screeningLabels[screening?.stage||'']||'会话接通后开始留意'}</strong><p>{screening?.error_code?screeningErrors[screening.error_code]||'后台判断暂不可用，尚未开始进一步了解。':screening?.stage==='urgent'?'先关注此刻感受和安全支持，暂停信息采集。':screening?.stage==='reviewing'?'语音连接仍保持着；后台正在看刚才这段文字，并会尽快回来继续。':screening?.review_status==='pending'?'刚才的梳理还在后台继续；你可以照常和我聊。':screening?.review_status==='normal'?'这段对话暂未安排后续信息采集；可以继续自然聊聊。':screening?.detector_status==='checked'&&!screening?.triggered?'这轮后台判断已完成，目前没有足够线索进入近况梳理；可以继续聊。':(screening?.review_mode||config.concern_review_mode)==='post_session'&&!screening?.triggered?'对话中会留意是否适合进一步了解；条件合适时可在本次开始采集。':screening?.stage==='waiting_context'?'有上次留下的信息需要继续了解，先等合适时机再自然梳理。':screening?.stage==='collecting'?'会沿着对话中相关的方向，一次聊一件；本次确认的量表信息会逐项保存，不等同正式施测或诊断。':'先听你慢慢说；是否继续了解会结合对话判断，不会只按轮数直接打分。'}</p></div></div>}<div className="voice-meter" aria-label="麦克风输入强度"><span style={{width:`${level}%`}}/></div><div className="voice-controls">{canStart?<button className="care-btn" disabled={!config?.enabled} onClick={()=>void start()}>开始语音对话</button>:<><button className="care-btn secondary" disabled={!connected} onClick={toggleMute}>{muted?'继续收音':'暂停收音'}</button><button className="care-btn secondary" disabled={!connected} onClick={interrupt}>打断回复</button><button className="care-btn" disabled={!connected} onClick={finish}>结束并保存</button></>}</div>{config&&!config.enabled&&<p className="care-notice">{config.message}</p>}<ErrorBox error={error}/>{connected&&<div className="care-actions"><button className="care-btn secondary" disabled={!lines.some(l=>l.role==='user'&&!l.final)} onClick={()=>{send({type:'commit'});speech.current.active=false;replyWait.current=Date.now();}}>发送这句话</button><button className="care-btn secondary" onClick={recover}>{stalled?'回复卡住，重新连接并保留记录':'重新连接并保留记录'}</button></div>}<p className="care-meta">{config?.is_test?'当前为联调测试，文字记录带测试标记。':'当前记录带非测试标志；不代表已完成真实性或专业核验。'}</p></section>
-    <section className="care-card voice-transcripts"><div className="voice-transcript-heading"><h2>正在聊的内容</h2></div><div aria-live="polite" aria-relevant="additions text" className="voice-lines">{lines.map(line=><article className={`voice-line ${line.role}`} key={line.message_id} data-testid={`voice-line-${line.message_id}`}><header><strong>{line.role==='user'?'您':'陪伴助手'}</strong><span>{line.interrupted?'已打断':line.final?'最终文字':'识别 / 回复中'}</span></header><p>{line.text}</p>{line.occurred_at&&<time>{date(line.occurred_at)}</time>}</article>)}</div></section></div>
-    {(screening?.collection_progress||savedProgress||savePending)&&<section className="care-card" data-testid="collection-save-status"><h2>自动保存进度</h2>{screening?.collection_progress&&<p>本轮关联任务：已确认 {screening.collection_progress.answered}/{screening.collection_progress.required} 项</p>}{savedProgress&&<p>最近一次后台保存：{date(savedProgress.saved_at)}{savedProgress.required>0&&<> · 已保存 {savedProgress.answered}/{savedProgress.required} 项</>}</p>}{savePending&&<p className="care-notice">部分原话仍待同步，系统会自动继续保存及核对。</p>}</section>}
-    <section className="care-card voice-record-status"><h2>本次记录</h2>{recording?.type==='records.saved'&&<p>双方最终文字已保存到历史。</p>}<div className="care-actions">{recording?.recording_session_id&&<><Link className="care-btn secondary" href={`/robot-care/sessions/${recording.recording_session_id}`}>查看本次记录</Link>{recording.type==='records.saved'&&<Link className="care-btn" href={`/robot-care/report?session=${recording.recording_session_id}`}>生成本次对话报告</Link>}</>}<button className="care-btn secondary" disabled={!canStart} onClick={retrySave}>重试待保存记录</button></div></section>
-    {config?.is_test&&<details className="care-card care-no-print"><summary>开发联调状态（仅测试环境）</summary><p className="care-meta">只查询本人当前通话的后台状态，不会强制触发采集。</p><button className="care-btn secondary" onClick={readDiagnostics}>查看后台状态</button>{debug&&<div role="status"><p>{debug.message}</p>{debug.active&&<p className="care-meta">用户最终转录：{debug.user_turns} 段 · 已检测到第 {debug.checked_user_turns} 段<br/>阶段：{debug.stage} · 检测状态：{debug.detector_status} · 最近错误：{debug.last_error_code||'无'}<br/>服务事件：{debug.transport?.last_remote_event??'无'}（{debug.transport?.last_remote_event_age_seconds??'未知'}秒前）· 上行音频帧：{debug.transport?.audio_frames??0} · 会话就绪：{debug.transport?.session_ready_ms??'未知'}毫秒<br/>最近文字：{debug.transport?.last_final_role??'无'}（{debug.transport?.last_final_age_seconds??'未知'}秒前）· 收音中断：{debug.transport?.capture_gap_count??0} 次<br/>指令版本：已发送 {debug.sent_policy_version??'无'} / 豆包已确认 {debug.applied_policy_version??'无'}</p>}</div>}</details>}
+        {config&&!config.enabled&&<p className="care-notice">{config.message}</p>}
+        <ErrorBox error={error}/>
+        <p className="care-meta">静默 {config?.silence_seconds??20} 秒或离开语音页时自动暂存；点击“结束对话并查看报告”或“退出登录”后结束本次对话并生成报告。</p>
+      </section>
+      <section className="care-card voice-transcripts">
+        <div className="voice-transcript-heading"><h2>本轮对话</h2></div>
+        <div ref={transcriptList} onScroll={trackTranscriptScroll} aria-live="polite" aria-relevant="additions text" className="voice-lines">
+          {lines.map(line=><article className={`voice-line ${line.role}`} key={line.message_id} data-testid={`voice-line-${line.message_id}`}>
+            <header><strong>{line.role==='user'?'您':'陪伴助手'}</strong>
+              <span>{line.interrupted?'已打断':line.final?'':'识别 / 回复中'}</span></header>
+            <p>{line.text}</p>{line.occurred_at&&<time>{date(line.occurred_at)}</time>}
+          </article>)}
+        </div>
+      </section>
+    </div>
   </CareShell>;
 }

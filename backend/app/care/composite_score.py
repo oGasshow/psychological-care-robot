@@ -6,7 +6,8 @@ project rules, not validated PHQ-ADS scoring or diagnostic probabilities.
 """
 from fractions import Fraction
 from decimal import Decimal, ROUND_HALF_UP
-from ..robot_records import owned, summary, RecordMessage
+from sqlalchemy import and_,func,select
+from ..robot_records import owned, summary, RecordMessage, RecordSession
 from ..voice.screening import ScreeningResult, CollectionTrace
 from .collection_history import collection_history
 
@@ -43,7 +44,44 @@ def calculate(answers):
         item9_answered=type(answers.get(('PHQ-9',9))) is int and 0 <= answers[('PHQ-9',9)] <= 3)
 
 
-def for_sessions(db, uid, session_ids, *, allowed_record_ids=None):
+def _episode_scope(db, uid, anchor):
+    """Return only complete snapshots available by the anchor, never today's plan."""
+    if anchor.source != 'doubao_realtime':
+        return None, []
+    saved = db.get(ScreeningResult, anchor.id)
+    trace = db.get(CollectionTrace, anchor.id)
+    episode = next((entry.payload.get('episode_id') for entry in (saved, trace)
+                    if entry and entry.owner == uid and entry.payload.get('episode_id')), None)
+    if not episode:
+        return None, []
+    count = select(func.count(RecordMessage.id)).where(
+        RecordMessage.recording_session_id == RecordSession.id).correlate(RecordSession).scalar_subquery()
+    prior = db.query(RecordSession.id).outerjoin(ScreeningResult, and_(
+        ScreeningResult.session_id == RecordSession.id, ScreeningResult.owner == uid)
+    ).outerjoin(CollectionTrace, and_(
+        CollectionTrace.session_id == RecordSession.id, CollectionTrace.owner == uid)
+    ).filter(RecordSession.user_id == uid, RecordSession.is_test == anchor.is_test,
+             RecordSession.source == anchor.source, RecordSession.state == 'closed',
+             RecordSession.id < anchor.id, RecordSession.last_sequence_no == count,
+             func.coalesce(ScreeningResult.payload['episode_id'].as_string(),
+                           CollectionTrace.payload['episode_id'].as_string()) == episode)
+    return episode, [sid for sid, in prior]
+
+
+def _completed_before_anchor(rows, anchor_id):
+    answered=set()
+    targets=set()
+    for row in rows:
+        if row['recording_session_id']==anchor_id:
+            continue
+        if row['stage']=='complete':
+            return True
+        targets.update(s['scale'] for s in row['scales'] if s['scale'] in SIZES)
+        answered.update((item['scale_id'],item['item']) for item in row['current_session_items'])
+    return bool(targets) and all((scale,i) in answered for scale in targets for i in range(1,SIZES[scale]+1))
+
+
+def for_sessions(db, uid, session_ids, *, allowed_record_ids=None, include_session_answers=False):
     """Latest coherent task in the selected scope; never sum independent tasks."""
     sessions = [owned(db, sid, uid) for sid in dict.fromkeys(session_ids)]
     sessions = [s for s in sessions if summary(db, s)['is_complete']]
@@ -53,8 +91,22 @@ def for_sessions(db, uid, session_ids, *, allowed_record_ids=None):
     allowed = {r for (r,) in db.query(RecordMessage.id).filter(RecordMessage.recording_session_id.in_(identifiers))}
     if allowed_record_ids is not None:
         allowed &= allowed_record_ids
+    anchor = sessions[0] if include_session_answers and len(sessions)==1 else None
+    episode_scope = None
+    if anchor:
+        episode_scope, prior = _episode_scope(db, uid, anchor)
+        if prior:
+            identifiers.extend(prior)
+            allowed.update(rid for rid, in db.query(RecordMessage.id).filter(
+                RecordMessage.recording_session_id.in_(prior)))
     rows = collection_history(db, uid, session_ids=identifiers, allowed_record_ids=allowed,
-        limit=None, session_only=True, verify_current=True)
+        limit=None, session_only=True, verify_current=True, include_session_answers=include_session_answers)
+    anchor_items = []
+    if anchor:
+        anchor_items = next((row['current_session_items'] for row in rows
+                             if row['recording_session_id']==anchor.id), [])
+        if episode_scope and not anchor_items and _completed_before_anchor(rows,anchor.id):
+            rows = []
     identities = {}
     task_payloads = {}
     for row in rows:
@@ -63,9 +115,15 @@ def for_sessions(db, uid, session_ids, *, allowed_record_ids=None):
         payload = saved.payload if saved and saved.owner == uid else trace.payload if trace and trace.owner == uid else {}
         episode, window = payload.get('episode_id'), payload.get('window_end')
         task_payloads[row['recording_session_id']] = payload
-        identities[row['recording_session_id']] = (row['is_test'], episode, window) if episode and window else ('single',row['recording_session_id'])
+        if episode_scope:
+            identities[row['recording_session_id']] = (row['is_test'],episode_scope)
+        else:
+            identities[row['recording_session_id']] = (row['is_test'], episode, window) if episode and window else ('single',row['recording_session_id'])
     groups = {}
-    for row in sorted(rows, key=lambda r:(r['started_at'],r['recording_session_id'])):
+    ordered = sorted(rows, key=lambda r:(r['started_at'], r['recording_session_id']))
+    if episode_scope:
+        ordered = sorted(rows, key=lambda r:r['recording_session_id'])
+    for row in ordered:
         own_items = row.get('current_session_items', [])
         pending_task = task_payloads[row['recording_session_id']].get('triggered') and row.get('stage') in ('checking_in','waiting_context','collecting','complete')
         if not row['scales'] and not own_items and not pending_task:
@@ -116,4 +174,7 @@ def for_sessions(db, uid, session_ids, *, allowed_record_ids=None):
             task_session_id=reading['latest'][1],included_in_combined=reading is latest))
     confirmed=[dict(scale_id=s,item=i,value=v) for (s,i),v in sorted(answers.items())
         if s in SIZES and type(i) is int and 1<=i<=SIZES[s] and type(v) is int and 0<=v<=3]
-    return dict(calculate(answers), scope_status='selected_complete_sessions',instruments=instruments,confirmed_items=confirmed)
+    result=dict(calculate(answers), scope_status='selected_complete_sessions',instruments=instruments,confirmed_items=confirmed)
+    if anchor and episode_scope:
+        result['anchor_items']=anchor_items
+    return result

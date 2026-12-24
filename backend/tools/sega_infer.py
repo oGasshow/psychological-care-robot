@@ -5,6 +5,8 @@ Input NPZ requires text/audio/question/gender/emotion with the author's aligned 
 """
 import argparse,hashlib,io,json,os,sys
 from pathlib import Path
+from contextlib import nullcontext
+from unittest.mock import patch
 
 PIN='0514201653d71728015cf4aea2816c9151b94f71'
 CHECKPOINT_SHA='f9b427f3928a56fde91e25265eea5aac8677e5fd4c369f2cb2ebac438cfbc8bd'
@@ -12,7 +14,21 @@ CHECKPOINT_SHA='f9b427f3928a56fde91e25265eea5aac8677e5fd4c369f2cb2ebac438cfbc8bd
 def run(args):
     import numpy as np
     import torch
-    torch.set_num_threads(2)
+    requested = os.getenv('ROBOT_CARE_SEGA_DEVICE', 'auto').strip().lower()
+    if requested not in ('auto', 'cpu', 'cuda'):
+        raise ValueError('invalid_sega_device')
+    threads = int(os.getenv('ROBOT_CARE_SEGA_THREADS', '2'))
+    if threads < 1:
+        raise ValueError('invalid_sega_threads')
+    torch.set_num_threads(threads)
+    device = requested
+    if requested == 'auto':
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    elif requested == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('sega_cuda_unavailable')
+    revision = args.reference / 'SOURCE_COMMIT.txt'
+    if revision.is_file() and revision.read_text(encoding='utf-8-sig').strip() != PIN:
+        raise ValueError('reference_revision_mismatch')
     root=args.reference/'EATD/3-model'
     sys.path.insert(0,str(root));sys.path.insert(0,str(root/'scripts'))
     checkpoint=root/'checkpoints/sega_best.pt'
@@ -21,10 +37,7 @@ def run(args):
     ck=torch.load(checkpoint,map_location='cpu',weights_only=True)
     for name,value in ck['env'].items():
         if value!='':os.environ[name]=str(value)
-    from models.graph_fusion import GraphFusion
-    device='cuda' if torch.cuda.is_available() else 'cpu'
     config=dict(ck['config']);config['cuda']=device=='cuda'
-    if device!='cuda':raise RuntimeError('author_reference_requires_cuda')
     names=['text','audio','question','gender','emotion']
     if args.fixture:
         import train as T
@@ -54,12 +67,18 @@ def run(args):
         raise ValueError('nonfinite_features')
     if not np.isin(values['gender'],[0,1]).all():raise ValueError('gender_feature_missing')
     if not np.allclose(values['emotion'].sum(-1),1,atol=1e-3):raise ValueError('emotion_probabilities_invalid')
-    model=GraphFusion(config,None,None).to(device)
-    # For a submitted sample use a single explicit fold; no mixing of evaluation protocols.
-    model.load_state_dict(ck['folds'][1]['state_dict'],strict=True);model.eval()
-    with torch.inference_mode():
-        output,_,_=model(*[torch.from_numpy(values[n]).float().to(device) for n in names],'test')
-        logits=output.detach().cpu().numpy()[0]
+    # The pinned GraphFusion moves two internal tensors to CUDA unconditionally.
+    # Limit the compatibility shim to this isolated model process and forward pass.
+    compatibility = (patch.object(torch.Tensor, 'cuda', lambda tensor, *a, **kw: tensor.cpu())
+                     if device == 'cpu' else nullcontext())
+    with compatibility:
+        from models.graph_fusion import GraphFusion
+        model=GraphFusion(config,None,None).to(device)
+        # For a submitted sample use a single explicit fold; no mixing of evaluation protocols.
+        model.load_state_dict(ck['folds'][1]['state_dict'],strict=True);model.eval()
+        with torch.inference_mode():
+            output,_,_=model(*[torch.from_numpy(values[n]).float().to(device) for n in names],'test')
+            logits=output.detach().cpu().numpy()[0]
     if not np.isfinite(logits).all():raise ValueError('nonfinite_model_output')
     return dict(status='succeeded',engine='SEGA-EATD-author-checkpoint',source_kind=source,
         reference_commit=PIN,checkpoint_sha256=digest,fold=1,device=device,

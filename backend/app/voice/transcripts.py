@@ -33,10 +33,11 @@ class Utterance:
     scripted_text: str = ''
     audio_sent: bool = False
     provider_response_id: str | None = None
+    stream_id: str = ''
 
     @property
     def message_id(self):
-        return self.role+'_'+hashlib.sha256(self.key.encode()).hexdigest()[:32]
+        return self.role+'_'+hashlib.sha256((self.stream_id + self.key).encode()).hexdigest()[:32]
 
     def public(self, final=False):
         return dict(type='transcript.final' if final else 'transcript.delta', message_id=self.message_id,
@@ -49,7 +50,8 @@ class Utterance:
                     playback_status='not_applicable' if self.role=='user' else 'interrupted' if self.interrupted else 'unknown')
 
 class Transcripts:
-    def __init__(self):
+    def __init__(self, stream_id=''):
+        self.stream_id = stream_id
         self.users, self.responses, self.aliases = {}, {}, {}
         self.active_user = None
         self.active_response = None
@@ -68,7 +70,7 @@ class Transcripts:
     def queue_speech(self, text, reply, *, prefix='followup_'):
         # Keep the scripted line off the transcript until matching audio is sent.
         entry=Utterance(prefix+reply.key, 'assistant', reply.turn_id,
-                        occurred_at=utc_now(), scripted_text=text)
+                        occurred_at=utc_now(), scripted_text=text, stream_id=self.stream_id)
         self.responses[entry.key]=entry
         self.queued_speech=entry
         if prefix=='safety_':
@@ -93,7 +95,7 @@ class Transcripts:
             key = f'user_turn_{self.turn+1}'
         if key not in self.users:
             self.turn += 1
-            self.users[key] = Utterance(key,'user',f'turn_{self.turn}',occurred_at=utc_now())
+            self.users[key] = Utterance(key,'user',f'turn_{self.turn}',occurred_at=utc_now(),stream_id=self.stream_id)
             # Seeduplex opens an ASR slot while the previous turn's TTS is
             # pending/playing. Anonymous PCM still belongs to that audio stream.
             if self.live_safety is None:
@@ -134,6 +136,7 @@ class Transcripts:
             key=self.queued_speech.key
             self.queued_speech=None
             self.waiting_cancel=False
+            self.cut_audio_turn=None
         if question_key and not key.startswith('safety_') and (
                 question_key not in self.aliases or not self.responses.get(key) or not self.responses[key].interrupted):
             self.aliases[question_key]=key
@@ -141,7 +144,7 @@ class Transcripts:
             self.aliases[response] = key
         if key not in self.responses:
             parent=self.users.get(question) or previous or self.live_safety
-            self.responses[key] = Utterance(key,'assistant',parent.turn_id if parent else turn_id,occurred_at=utc_now())
+            self.responses[key] = Utterance(key,'assistant',parent.turn_id if parent else turn_id,occurred_at=utc_now(),stream_id=self.stream_id)
         entry = self.responses[key]
         if response:
             entry.provider_response_id=response

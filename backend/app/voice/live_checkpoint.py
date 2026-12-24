@@ -5,7 +5,7 @@ import logging
 from ..robot_records import RecordSession,transaction,now
 from .collection_sources import attach_sources_in_db,answer_records
 from .collection_plan import CollectionPlan,key
-from .screening import CollectionTrace,ScreeningResult,has_collected_items
+from .screening import CollectionTrace,ScreeningResult,has_collected_items,session_answers
 logger=logging.getLogger(__name__)
 
 
@@ -32,7 +32,8 @@ def save_checkpoint(uid,sid,controller,references):
         view=s.view();view.update(source_save_status='pending_sources' if missing else 'saved',snapshot_kind='live_checkpoint')
         trace=db.get(CollectionTrace,sid)
         if s.enabled and (not trace or trace.payload.get('version',-1)<=s.version):
-            db.merge(CollectionTrace(session_id=sid,owner=uid,payload=view))
+            snapshot = dict(view, session_answers=session_answers(trace, uid, sid, view))
+            db.merge(CollectionTrace(session_id=sid,owner=uid,payload=snapshot))
             if has_collected_items(view):db.merge(ScreeningResult(session_id=sid,owner=uid,payload=view))
         return dict(type='screening.saved',recording_session_id=sid,version=s.version,saved_at=now(),
             answered=sum(scale['answered'] for scale in view['scales']),required=sum(scale['required'] for scale in view['scales']),pending_answers=len(missing))

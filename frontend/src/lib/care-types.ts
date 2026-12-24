@@ -137,7 +137,7 @@ export interface ReportData {
 }
 export interface SegaStatus { message: string; probe_allowed: boolean; installed: boolean }
 export interface SegaProbe { status: string; device?: string }
-export interface VoiceConfig { enabled: boolean; conditional_collection_enabled: boolean; is_test: boolean; message: string; concern_review_mode?: string; demo_mode?: boolean; sega_capture_available?: boolean; voices?: {id: string; name: string}[]; default_voice?: string; default_speed?: number }
+export interface VoiceConfig { vad_rms?:number; silence_seconds?: number; enabled: boolean; conditional_collection_enabled: boolean; is_test: boolean; message: string; concern_review_mode?: string; demo_mode?: boolean; sega_capture_available?: boolean; voices?: {id: string; name: string}[]; default_voice?: string; default_speed?: number }
 export interface DeploymentMode { mode:'normal'|'demo'|'unavailable';name:string;demo_mode:boolean;description?:string }
 export interface CollectionSaveReceipt {type:'screening.saved';recording_session_id:number;version:number;saved_at:string;answered:number;required:number;pending_answers:number}
 export interface ScreeningStatus {
@@ -149,7 +149,8 @@ export interface ScreeningStatus {
   demo_progress?: {answered:number;required:number;total:number|null;max_score:number}|null;
 }
 export interface RecordingReceipt {
-  type: 'records.saved' | 'records.pending' | 'records.error'; recording_session_id?: number; pending?: number; message?: string;
+  manual_scale?:boolean;
+  type: 'records.saved' | 'records.pending' | 'records.error'; in_place?:boolean; reconnect?:boolean; dirty?:boolean; recording_session_id?: number; pending?: number; message?: string;
 }
 export interface VoiceDiagnostics {
   active: boolean; message: string; user_turns?: number; checked_user_turns?: number; stage?: string;
@@ -162,8 +163,10 @@ export type VoiceEvent = AudioDelta | ScreeningStatus | RecordingReceipt | Colle
   | { type: 'transcript.delta' | 'transcript.final'; message_id: string; role: string; text: string; interrupted?: boolean; occurred_at?: string }
   | { type: 'audio.done'; message_id: string }
   | { type: 'screening.result_failed' | 'screening.save_pending' | 'error'; message: string }
-  | { type: 'status'; state: string; message: string }
-  | { type: 'dialogue.finished' | 'session.ready' | 'playback.clear' | 'screening.policy_applied' | 'screening.detector_checked' | 'playback.status' };
+  | { type: 'save.progress'; percent:number; message:string }
+  | { type: 'status'; state: string; message: string; in_place?:boolean }
+  | { type: 'session.ready'; resumed?:boolean; recording_session_id?:number|null }
+  | { type: 'dialogue.finished' | 'playback.clear' | 'screening.policy_applied' | 'screening.detector_checked' | 'playback.status' };
 
 export interface ScaleSummary {
   partial_score?:number|null;partial_max?:number|null;

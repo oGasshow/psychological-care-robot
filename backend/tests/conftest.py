@@ -125,6 +125,12 @@ def isolated_db_and_network(monkeypatch):
         raise AssertionError('Model invocation forbidden')
     monkeypatch.setattr(ollama.AsyncClient, 'chat', no_async_model)
     monkeypatch.setattr(ollama.Client, 'chat', no_model)
+    # Never let a post-close task write into the next test's freshly reset DB.
+    from concurrent.futures import ThreadPoolExecutor
+    from app.voice import negative_emotion
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='test-voice-close') as pool:
+        monkeypatch.setattr(negative_emotion, '_close_pool', pool)
+        yield
 
 @pytest.fixture
 def actors(trace):

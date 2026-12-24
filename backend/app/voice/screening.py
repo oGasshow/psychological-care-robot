@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import re
 from types import SimpleNamespace
+from uuid import uuid4
 
 from sqlalchemy import Column, Integer, String, JSON, ForeignKey
 from ..database import Base
@@ -233,11 +234,21 @@ def accepts_review_transition(text):
         normalized))
 
 
+# Whole replies only: a half-day, a speculative statement or a negative
+# confirmation is not an endorsement of the half-of-days category.
+HALF_DAYS = re.compile(r'(?:我)?(?:大概|大约|差不多)?(?:有)?一半(?:吧一半)?(?:的?(?:天数|日子))?(?:吧|呀|啊|呢)?')
+CLEAR_NONE = re.compile(r'(?:我)?(?:没有没有|真没有|确实没有|并没有(?:这样)?)(?:的|呀|啊|呢)?')
+NEGATIVE_CHECK = re.compile(r'难道|莫非|反问|(?<!是)不是|并不|并非|从来不|没有过|会不会(?:完全)?(?:没有|不再)|不会.{0,12}(?:对吗|是吗|吧[？?])')
+
+
 def explicit_frequency(text, options):
     """Extract one explicit self-reported frequency, never severity or a guess."""
     normalized=re.sub(r'[。！!，,？?\s]','',text)
     if re.search(r'不确定|说不准|也许|可能|假如|如果|比如|举例|听说|别人|朋友说|他说|她说|家人说',normalized):return None
     if re.search(r'没有几天|没几天',normalized):return None
+    if options==OPTIONS and not re.search(r'[？?]',text):
+        if HALF_DAYS.fullmatch(normalized):return 2
+        if CLEAR_NONE.fullmatch(normalized):return 0
     zero=bool(re.fullmatch(r'(这|那)?倒?是?(完全|确实|真的)?没有(啊|呀|呢|的)?',normalized)
         or re.search(r'从来没有|完全没有|没有这种情况|这种情况(我)?没有|一点(也|都)没有',normalized))
     if re.search(r'(不(太|算|是|怎么)?|没有)(经常|常常|有时|偶尔|几乎总是)',normalized):return None
@@ -255,6 +266,9 @@ def explicit_frequency(text, options):
 def frequency_answer(text,options,question,topic_question=None):
     if options == OPTIONS:
         normalized = re.sub(r'[。！!，,？?\s]', '', text)
+        if re.search(r'[？?]',text):return None
+        if CLEAR_NONE.fullmatch(normalized) or HALF_DAYS.fullmatch(normalized):
+            return None if NEGATIVE_CHECK.search(question) else explicit_frequency(text,options)
         if (question_item(topic_question or question,'PHQ-9')==9
                 and re.fullmatch(r'(?:回顾)?(?:最近两周|这两周)?我完全没有伤害自己的念头也没有觉得死了更好',normalized)):
             return 0
@@ -287,9 +301,18 @@ def frequency_answer(text,options,question,topic_question=None):
         for phrase in sorted(phrases,key=len,reverse=True):residue=residue.replace(phrase,'')
         if residue and residue not in (topic_question or question):return None
         return value
-    if options==OPTIONS and re.fullmatch(r'不会(?:呀|的)?[。！!，,\s]*',text):
-        if '会不会' in question and not re.search(r'大多|经常|频繁|大半|一半|每天|老是|总是',question):
-            return 0
+    if options==OPTIONS and re.fullmatch(r'(?:我)?(?:完全)?不会(?:呀|的)?',normalized):
+        # A direct denial of a scripted symptom, never a denial of a
+        # suggested frequency or a substitute for the current safety check.
+        if question in CORE_OPENERS.values():return 0
+        if '会不会' not in question or NEGATIVE_CHECK.search(question):return None
+        # A direct symptom question can include colloquial 经常. Denying a
+        # specific frequency (e.g. 每天 or 老是) alone does not establish zero.
+        if re.search(r'大多|大半|一半|每天|老是|总是|几天|多少天|几乎天天',question):return None
+        if re.search(r'经常|频繁',question):
+            topic=topic_question or question
+            if not question_item('最近两周，'+topic,'PHQ-9'):return None
+        return 0
     if re.fullmatch(r'(是的|对|没错|确实|确实是|会的呀|会的|会呀|对呀|是呀|会的会的)[。！!，,\s]*',text):
         if re.search(r'(?<!是)不是|不算|不怎么|不太|并不|并非|很少|不常|少有',question):return None
         values=[i for i,option in enumerate(options) if option in question]
@@ -342,6 +365,9 @@ def question_item(text,scale,*,preferred_index=None):
         if not re.search(r'食欲(?:差|不好|下降|减少)|吃不下|吃太多|吃很多|没胃口',question):
             return None
     matched=exact or [i+1 for i,cues in enumerate(TOPIC_CUES[scale]) if any(c in question for c in cues)]
+    if scale=='PHQ-9' and 6 in matched and 8 in matched and not re.search(
+            r'自责|失望|价值|责怪自己|否定自己|觉得自己.{0,12}(?:不好|很差|没用)',question):
+        matched.remove(6)  # “觉得自己说话、动作变慢” is not self-criticism.
     if len(matched)!=1 and preferred_index not in matched:return None
     index=preferred_index if preferred_index in matched else matched[0]
     guard=POLARITY_GUARDS.get((scale,index))
@@ -349,7 +375,7 @@ def question_item(text,scale,*,preferred_index=None):
     negative={
         ('PHQ-9',2):r'低落|沮丧|没有盼头|没盼头|不开心|心情不好',('PHQ-9',3):r'难以入睡|睡不着|睡不好|睡眠中断|睡得过多|失眠|难以睡|睡得太多|睡觉(?:的情况|怎么样|好不好)|睡得(?:不好|不踏实|过多)',
         ('PHQ-9',4):r'疲倦|疲惫|缺乏精力|没.{0,3}精力|没力气|提不起劲|乏力|很累',('PHQ-9',5):r'食欲|吃得过多|吃很多|吃太多|吃不下|胃口差|没胃口',
-        ('PHQ-9',6):r'自责|失望|没价值|没有价值|责怪自己|否定自己|觉得自己.{0,12}(?:不好|很差|没用)',('PHQ-9',8):r'变慢|缓慢|坐立不安',('PHQ-9',9):r'伤害|死|不想活',
+        ('PHQ-9',6):r'自责|失望|没价值|没有价值|责怪自己|否定自己|觉得自己.{0,12}(?:不好|很差|没用)',('PHQ-9',8):r'变(?:得)?慢|缓慢|坐立不安',('PHQ-9',9):r'伤害|死|不想活',
         ('GAD-7',1):r'紧张|焦虑|坐立不安',('GAD-7',2):r'停止|控制|停不下',('GAD-7',3):r'担忧|担心',
         ('GAD-7',5):r'烦躁|难以安坐|坐立',('GAD-7',6):r'烦恼|急躁|烦躁',('GAD-7',7):r'可怕|害怕|担心'}
     if (scale,index) in negative and not re.search(negative[(scale,index)],question):return None
@@ -392,6 +418,9 @@ class Screening:
         self.demo_mode = False
         self.direct_collection = False
         self.trigger_origin = 'context_model'
+        self.manual_started_at = None
+        self.manual_prompt_sid = None
+        self.manual_after_safety = False
         self.stop_reason = None
         self.stage = 'companionship'
         self.signals, self.target_scales, self.decisions = [], [], []
@@ -454,6 +483,10 @@ class Screening:
             return None
         if self.needs_current_safety_check:
             return SAFETY_CHECK_QUESTION if not self.safety_check_asked else None
+        if self.manual_after_safety and self.stage=='collecting':
+            self.manual_after_safety=False
+            if not self.question_key and self.current():
+                return CORE_OPENERS[self.current()[:2]]
         if not self.demo_mode:
             return None
         if (not self.triggered or (self.current_call_answered and not self.user_invited_questions)
@@ -481,6 +514,48 @@ class Screening:
         self.review_status='follow_up'
         self.review_completed=False
         return True
+
+    def has_open_phq(self):
+        return ('PHQ-9' in self.target_scales and self.stage not in ('complete','declined')
+                and any(f'{scale}:{i}' not in self.answers for scale,i in CORE_OPENERS
+                        if scale in self.target_scales))
+
+    def request_manual_scale(self, sid, user_ids, timestamp):
+        """Keep a valid unfinished episode, including its original evidence window."""
+        safety=self.stage=='urgent' or self.needs_current_safety_check
+        if not self.has_open_phq():
+            self.answers={}
+            self.observations=[]
+            self.episode_id=uuid4().hex
+            self.window_end=recall_date(timestamp)
+            self.manual_started_at=timestamp
+            self.target_scales=['PHQ-9']
+            self.trigger_origin='manual_button'
+            self.detector='manual-user-trigger-v1'
+            self.signals=list(dict.fromkeys(user_ids))
+            self.last_answered_scale=None
+            self.current_call_answered=False
+        self.core_only=True
+        self.detector_status='follow_up'
+        self.manual_prompt_sid=sid
+        if sid not in self.history_session_ids:self.history_session_ids.append(sid)
+        self.stop_reason=self.pending=self.candidate_context=self.confirmation_context_id=None
+        self.question_key=self.question_context=self.question_followup=self.window_context=None
+        self.collection_feedback=self.last_repeated_topic=None
+        self.preferred_item=next((scale,i) for scale,i in CORE_OPENERS
+                                 if scale in self.target_scales and f'{scale}:{i}' not in self.answers)
+        self.defer_collection_turns=0
+        self.confirmation_asked=self.end_after_response=self.closing_question_asked=False
+        self.user_invited_questions=True
+        self.manual_after_safety=False
+        if safety:
+            self.history_danger_unresolved=True
+            self.current_safety_discussed=self.safety_check_asked=False
+            self.safety_question_turn=None
+            self.stage='checking_in'
+        else:
+            self.start_collection()
+        self.version+=1
 
     def read_safety_reply(self, entry):
         if not (self.normal_live and self.needs_current_safety_check and self.safety_question_turn
@@ -520,7 +595,7 @@ class Screening:
 
     @property
     def triggered(self):
-        return bool(self.target_scales and self.signals)
+        return bool(self.target_scales and (self.signals or self.trigger_origin=='manual_button'))
 
     def concern(self, ids, version, target_scales=None):
         # External models only identify a concern. They cannot bypass the pacing
@@ -657,7 +732,7 @@ class Screening:
                 return scale, index, ITEMS[scale][index-1]
         remaining=((scale,i+1,topic) for scale in self.target_scales for i,topic in enumerate(ITEMS[scale])
                    if f'{scale}:{i+1}' not in self.answers)
-        if not self.core_only:
+        if not self.core_only or self.trigger_origin=='manual_button':
             return next(remaining,None)
         def topic_order(item):
             scale,index,_=item
@@ -678,6 +753,8 @@ class Screening:
         topics=[core_concern_item(part.strip()) for part in re.split(r'[。；，,!！]',text)]
         for topic in filter(None,topics):
             scale,index=topic
+            if self.trigger_origin=='manual_button' and scale not in self.target_scales:
+                continue
             if scale not in self.target_scales:
                 self.target_scales.append(scale)
                 self.signals=list(dict.fromkeys([*self.signals,entry.message_id]))
@@ -789,6 +866,7 @@ class Screening:
 
     def observe(self, entry):
         if self.enabled and entry.role == 'assistant' and entry.final:
+            previous_question_key = self.question_key
             if self.defer_collection_turns>0:
                 self.defer_collection_turns-=1
                 self.collection_feedback=None
@@ -832,7 +910,11 @@ class Screening:
                         matches=[(target,question_item(scoped,target,preferred_index=index if target==scale else None))
                                  for target in self.target_scales]
                         matches=[(target,number) for target,number in matches if number]
-                        if (scale,index) in matches:asked=index
+                        if ('PHQ-9',8) in matches and re.search(r'(?:说话|动作).{0,8}(?:变(?:得)?慢|缓慢)',scoped):
+                            # Motor slowing plus restlessness is the paired PHQ-9
+                            # question, even when GAD-7 also matches 坐立不安.
+                            scale,asked='PHQ-9',8
+                        elif (scale,index) in matches:asked=index
                         elif len(matches)==1:scale,asked=matches[0]
                         else:asked=None
                     else:
@@ -884,6 +966,8 @@ class Screening:
                     and re.search(r'对吗|是吗|确认|理解.*对|吗[？?]?', entry.text)):
                 self.confirmation_asked = True
                 self.confirmation_context_id = entry.message_id
+            if not self.demo_mode and self.stage == 'collecting' and self.question_key != previous_question_key:
+                self.version += 1
             return
         if (not self.enabled or entry.role != 'user' or not entry.final
                 or entry.message_id in self.seen):
@@ -936,7 +1020,11 @@ class Screening:
                 self.action('decline')
             elif safety_reply=='addressed':
                 self.current_safety_discussed=True
-                self.stage='waiting_context' if self.triggered else 'companionship'
+                self.stage=('complete' if self.triggered and not self.current() else
+                            'waiting_context' if self.triggered else 'companionship')
+                if self.stage=='waiting_context' and self.user_invited_questions:
+                    self.start_collection()
+                    self.manual_after_safety=True
             elif self.stage=='waiting_context' and self.capture_frequency_answer(entry,while_waiting=True):
                 pass
             elif (self.triggered and not self.needs_current_safety_check and self.stage in ('waiting_context','collecting')
@@ -991,7 +1079,7 @@ class Screening:
                         matches = [i for i, option in enumerate(OPTIONS_BY_SCALE[self.current()[0]]) if option == canonical]
                         if len(matches) == 1 and (not self.streamlined or self.question_key==f'{self.current()[0]}:{self.current()[1]}'):
                             self.pending = (matches[0], entry.message_id)
-        if (self.core_only and not self.demo_mode and self.triggered and self.trigger_origin=='sega_model'
+        if (self.core_only and not self.demo_mode and self.triggered and self.trigger_origin in ('sega_model','manual_button')
                 and self.stage=='waiting_context' and not self.needs_current_safety_check
                 and not self.end_after_response):
             self.sega_comfort_turns += 1
@@ -1027,7 +1115,7 @@ class Screening:
                                total=sum(v['value'] for v in values) if complete else None,
                                status='complete_unverified' if complete else 'incomplete', items=values))
         return dict(type='screening.status', stage=self.stage, version=self.version, review_status=self.review_status, review_mode=self.review_mode, scales=scales,
-                    demo_mode=self.demo_mode,trigger_origin=self.trigger_origin,
+                    demo_mode=self.demo_mode,trigger_origin=self.trigger_origin,manual_started_at=self.manual_started_at,
                     triggered=self.triggered, source='conversation_assisted', verification_status='unverified',
                     protocol='conditional-dialogue-indicators-v1', indicator_version='conversation-indicator-3x5-v1',
                     recall_window='past_two_weeks',
@@ -1079,13 +1167,18 @@ class Screening:
                 '严格按后台当前话题逐项交流，不自行改成睡眠、食欲等其他问题。频率可为从不、较少、有时、经常、几乎总是。仍尊重拒绝，危险表达优先安全支持。')
         if self.end_after_response:
             return base+'用户已明确表示暂时没有其他想聊的内容。简短温暖告别，不再提问，不总结分数或诊断。'
-        if self.triggered and self.answers and self.stage not in ('urgent','declined','paused','complete'):
+        show_progress = self.triggered and bool(self.answers) and self.stage not in ('urgent','declined','paused','complete')
+        item = self.current() if show_progress or self.stage == 'collecting' else None
+        just_asked = (not self.demo_mode and self.stage == 'collecting' and not self.pending
+                      and item is not None and self.question_key == f'{item[0]}:{item[1]}')
+        if show_progress or just_asked:
+            remaining = [(scale, i, topic) for scale in self.target_scales for i, topic in enumerate(ITEMS[scale], 1)
+                         if f'{scale}:{i}' not in self.answers]
+        if show_progress:
             completed=[ITEMS[scale][int(index)-1] for key in self.answers for scale,index in [key.split(':')]]
-            remaining=[topic for scale in self.target_scales for i,topic in enumerate(ITEMS[scale],1) if f'{scale}:{i}' not in self.answers]
             base+=('后台已保存的方向：'+'、'.join(completed)+'。这些方向已完成，不重复询问它们的频率，也不重新确认。'
-                '尚缺的方向：'+('、'.join(remaining) or '无')+'。')
-            next_item=self.current()
-            if next_item:base+='下一项只了解“'+next_item[2]+'”，不要重问已完成方向，不跳到未安排的条目。'
+                '尚缺的方向：'+('、'.join(topic for _, _, topic in remaining) or '无')+'。')
+            if item and not just_asked:base+='下一项只了解“'+item[2]+'”，不要重问已完成方向，不跳到未安排的条目。'
             if self.streamlined and getattr(self,'last_repeated_topic',None):
                 base+='刚才重复询问了已保存的“'+self.last_repeated_topic+'”。请立即纠正后续话题，不能再问这一方向或把其回答当成其他条目。'
         if self.streamlined:base+='已明确时间范围和频率的回答由后台记录，不重复索要确认；只有含糊回答才温和澄清。只使用当前条目对应的频率选项，不混用不同量表的选项。'
@@ -1094,13 +1187,31 @@ class Screening:
                 '可以回应此刻生活中的事；绝不主动发起PHQ-9、GAD-7，或询问“最近两周有多少天”之类量表频率。'
                 '只有用户本人明确请求做量表时，才按后台状态自然回应。')
         if not self.demo_mode and self.stage=='waiting_context' and self.triggered:
-            return base+('账号已有通话后SEGA模型留下的待采集任务。情绪安慰始终优先，先听用户当前的烦恼并真诚回应。'
+            return base+('账号已有待继续的采集任务。情绪安慰始终优先，先听用户当前的烦恼并真诚回应。'
                 '用户仍在倾诉、求助或明显难过时不要切入量表。待后台判断合适并进入采集阶段，'
                 '再自然了解一个未答方向；此阶段不主动问“最近两周有多少天”，也不机械念出选项。')
         if not self.demo_mode and self.stage=='collecting':
             if getattr(self,'collection_feedback',None):base+=self.collection_feedback
+            # The provider can start replying before the user's final transcript reaches us.
+            if just_asked:
+                topic = item[2]
+                next_item = next((other for other in remaining if other[:2] != item[:2]), None)
+                base += ('情绪安慰始终第一优先。用户正倾诉其他困扰、求助、明显难过或不愿继续时，优先陪伴或答疑，本轮不问量表。'
+                         '如有自伤或自杀风险，停止量表提问，优先安全关怀。不要暗示答案、猜测或代填，不机械念选项。'
+                         '明确频率包括“完全没有”“没有”“不会”“有几天”“一半天数”“超过一半天数”“几乎每天”或可确定档位的具体天数。')
+                if not next_item:
+                    return base + (f'刚才已问过最后一项最近两周“{topic}”的频率问题，用户紧接着的回答针对这一项。'
+                                   '若用户已给出明确频率，简短温和回应并回到日常陪伴，不再重复追问该题或其他量表题。'
+                                   '仅在回答含糊、无法确定天数档位时温和澄清一次。')
+                next_scale, next_idx, next_topic = next_item
+                opener = CORE_OPENERS.get((next_scale, next_idx), '')
+                return base + (
+                    f'刚才已经向用户问过最近两周“{topic}”的频率问题，用户紧接着的回答正是针对“{topic}”。'
+                    f'若用户已给出明确频率，请简短温和接住感受，不要重复追问或反问确认“{topic}”，'
+                    f'直接自然衔接下一个未答方向“{next_topic}”，把“最近两周”和“大概有多少天”自然融在同一句话里。'
+                    + (f'可参考：“{opener}”' if opener else '')
+                    + f'只有回答含糊（如只说“有一点”“偶尔”）、无法判断天数档位时，才温和澄清“{topic}”大概有几天。')
             if self.user_invited_questions:base+='用户已明确邀请你继续提问。请在本轮依次了解多个未完成方向，不把邀请转回让用户自己找话题；仍须回应感受、一次一个问题并尊重停止。'
-            item=self.current()
             if self.pending and item:
                 scale,_,topic=item
                 option=OPTIONS_BY_SCALE[scale][self.pending[0]]
@@ -1212,6 +1323,23 @@ def has_collected_items(payload):
     return bool(payload.get('triggered', True) and any(s.get('answered', 0) > 0 for s in payload.get('scales', [])))
 
 
+def session_answers(trace, uid, sid, view):
+    """Keep evidence for one login period even if a later stream saves a partial view."""
+    answers = {}
+    if (trace is not None and trace.owner == uid and
+            (not view.get('manual_started_at') or trace.payload.get('episode_id')==view.get('episode_id'))):
+        answers.update(trace.payload.get('session_answers', {}))
+    for scale in view.get('scales', []):
+        name = scale['scale']
+        if name not in CORE_TARGETS:
+            continue
+        for index, item in enumerate(scale['items'], 1):
+            refs = item.get('source_refs') if item else None
+            if refs and all(ref['recording_session_id'] == sid for ref in refs):
+                answers[f'{name}:{index}'] = item
+    return answers
+
+
 def save_result(uid, sid, controller):
     from ..database import SessionLocal
     # Ordinary conversation must not create empty PHQ/GAD records.
@@ -1219,10 +1347,12 @@ def save_result(uid, sid, controller):
         return False
     with SessionLocal() as db:
         view=controller.view()
-        db.merge(CollectionTrace(session_id=sid,owner=uid,payload={k:view[k] for k in
-            ('version','stage','triggered','detector_status','detector_version','review_status','review_mode','demo_mode','trigger_origin','protocol','purchase_notice_version',
-             'observations','history_session_ids','history_danger_unresolved','episode_id','window_end','transport_diagnostics')}))
-        if has_collected_items(view):
+        payload = {k:view[k] for k in
+            ('version','stage','triggered','detector_status','detector_version','review_status','review_mode','demo_mode','trigger_origin','manual_started_at','protocol','purchase_notice_version',
+             'observations','history_session_ids','history_danger_unresolved','episode_id','window_end','transport_diagnostics')}
+        payload['session_answers'] = session_answers(db.get(CollectionTrace, sid), uid, sid, view)
+        db.merge(CollectionTrace(session_id=sid,owner=uid,payload=payload))
+        if has_collected_items(view) or (controller.manual_started_at and db.get(ScreeningResult,sid)):
             db.merge(ScreeningResult(session_id=sid, owner=uid, payload=view))
         db.commit()
     return has_collected_items(view)

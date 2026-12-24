@@ -75,9 +75,10 @@ def test_end_request_requires_a_standalone_intent(text,should_end):
 
 
 @contextmanager
-def cloud(user_texts=None, *, audio_only=False, ignore_silence=False, frames_per_turn=1, synthesize_speech=False):
+def cloud(user_texts=None, *, assistant_texts=None, audio_only=False, ignore_silence=False, frames_per_turn=1, synthesize_speech=False, connections=None):
     received=[]
     def handler(ws):
+        if connections is not None:connections.append(ws)
         input_count=0
         try:
             for raw in ws:
@@ -102,9 +103,10 @@ def cloud(user_texts=None, *, audio_only=False, ignore_silence=False, frames_per
                     turn = input_count // frames_per_turn
                     q=f'u{turn}';r=f'r{turn}'
                     spoken=user_texts[min(turn-1,len(user_texts)-1)] if user_texts else '虚构：今天开心'
+                    reply_text = assistant_texts[turn-1] if assistant_texts else '我在听，可以慢慢说。'
                     events=[dict(type='conversation.item.input_audio_transcription.started',item_id=q),
                             dict(type='conversation.item.input_audio_transcription.completed',item_id=q,text=spoken),
-                            dict(type='response.output_text.done',question_id=q,response_id=r,text='我在听，可以慢慢说。'),
+                            dict(type='response.output_text.done',question_id=q,response_id=r,text=reply_text),
                             dict(type='response.output_audio.delta',question_id=q,response_id=r,delta=base64.b64encode(b'\0'*640).decode()),
                             dict(type='response.output_audio.done',question_id=q,response_id=r)]
                     if audio_only:
@@ -129,6 +131,7 @@ class FakeRecorder:
     def enqueue(self,entry):
         self.entries.append(entry.wire());entry.recorded=True
     def finish(self):return dict(type='records.saved',recording_session_id=123,pending=0)
+    def pause(self):return self.sync_partial()
     def sync_partial(self,seconds=3.5):return dict(type='records.saved',recording_session_id=123,pending=0)
 
 
@@ -225,14 +228,14 @@ def test_diagnostics_identifies_inherited_collection_stop_before_first_user_turn
             while ws.receive_json()['type']!='records.saved':pass
 
 
-def test_silence_closes_session_and_saves_transcript(actors,monkeypatch):
+def test_silence_stages_audio_and_saves_transcript(actors,monkeypatch):
     actor,_=actors
     with cloud(ignore_silence=True,frames_per_turn=15) as (address, _):
         setup_bridge(monkeypatch,address)
         queued=[]
         monkeypatch.setattr(api.sega_live,'silence_seconds',lambda:0.5)
         monkeypatch.setattr(api.sega_live,'available',lambda:True)
-        monkeypatch.setattr(api.sega_live,'enqueue',lambda uid,sid,capture:queued.append((uid,sid,capture)))
+        monkeypatch.setattr(api.sega_live,'stage_audio',lambda uid,sid,capture:queued.append((uid,sid,capture)))
         with actor.client.websocket_connect('/api/robot-voice/live') as ws:
             ws.send_json(dict(type='authenticate',token=actor.token,sega_gender='female'))
             for _ in range(3):
@@ -240,7 +243,7 @@ def test_silence_closes_session_and_saves_transcript(actors,monkeypatch):
                     event=ws.receive_json()
                     if event['type']=='audio.done':break
                 ws.send_json(dict(type='playback',state='completed',message_id=event['message_id']))
-                for _ in range(15):ws.send_bytes(b'\x00\x08'*320)
+                for _ in range(15):ws.send_bytes((b'\x00\x08'*40+b'\x00\xf8'*40)*4)
             ws.send_bytes(bytes(640))
             statuses=[]
             while True:
@@ -671,6 +674,9 @@ def test_crisis_path_a_zero_leak_real_storage_and_next_turn(actors,manager,monke
         assert response.status_code==200 and response.json()['danger_notice']['count']==1
         alerts=manager.request('GET','/api/care-management/safety-alerts?is_test=true').json()['items']
         assert any(item['session_id']==sid and item['manual_contact_required'] for item in alerts)
+        assert actor.detail(sid).json()['state'] == 'open'
+        finalized = actor.request('POST', '/api/robot-voice/session/finalize')
+        assert finalized.status_code == 200 and finalized.json()['recording_session_id'] == sid
         report=actor.request('GET',f'/api/robot-insights/reports/template/{sid}').json()
         assert report['scale_empty_hint']=='本次对话优先提供安全关怀，已暂停量表采集。'
 
@@ -998,13 +1004,13 @@ def test_normal_live_automatically_records_three_voice_pairs(actors,monkeypatch,
         captured=[]
         monkeypatch.setattr(api.sega_live,'available',lambda:True)
         monkeypatch.setattr(api.sega_live,'allowed_for',lambda is_test:True)
-        monkeypatch.setattr(api.sega_live,'enqueue',lambda uid,sid,audio:captured.append((uid,sid,audio)))
+        monkeypatch.setattr(api.sega_live,'stage_audio',lambda uid,sid,audio:captured.append((uid,sid,audio)))
         with actor.client.websocket_connect('/api/robot-voice/live') as ws:
             ws.send_json(dict(type='authenticate',token=actor.token,device_id='pi_adapter_test',sega_gender=supplied))
             while ws.receive_json()['type']!='session.ready':pass
             while ws.receive_json()['type']!='audio.done':pass
             for turn in range(3):
-                for _ in range(15):ws.send_bytes(b'\x00\x08'*320)
+                for _ in range(15):ws.send_bytes((b'\x00\x08'*40+b'\x00\xf8'*40)*4)
                 while ws.receive_json()['type']!='audio.done':pass
                 assert api.RUNTIMES[actor.uid]['controller'].stage=='companionship'
             ws.send_json(dict(type='finish'))

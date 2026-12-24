@@ -142,6 +142,15 @@ def users(q: Annotated[str, Query(max_length=50)] = '',
 def user_detail(uid: ResourceID, is_test: bool = False, mid=Depends(manager)):
     with transaction() as db:
         value = user_view(db, subject(db, uid), is_test)
+        # The report list remains closed-only. Expose no open transcript or identifiers.
+        value['has_open_voice'] = db.query(RecordSession.id).join(
+            RecordMessage, RecordMessage.recording_session_id == RecordSession.id
+        ).filter(
+            RecordSession.user_id == uid, RecordSession.is_test == is_test,
+            RecordSession.source == 'doubao_realtime', RecordSession.state == 'open',
+            RecordSession.external_session_id.startswith('voice_', autoescape=True),
+            RecordMessage.role == 'user', RecordMessage.text_status == 'completed',
+        ).first() is not None
     record_access(mid, 'read_user', uid)
     return value
 
