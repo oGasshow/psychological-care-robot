@@ -2,7 +2,7 @@
 
 面向树莓派和开发电脑的心理陪伴平台，提供豆包实时语音、对话记录、PHQ-9／GAD-7 辅助采集、情绪趋势和评估报告。管理员可以远程查看报告、核实安全关注线索并记录人工跟进。
 
-[使用手册](docs/USER_MANUAL.md) · [快速开始](docs/getting-started.md) · [评估报告说明](docs/features/user-report-template.md) · [全部文档](docs/README.md)
+[使用手册](docs/USER_MANUAL.md) · [快速开始](docs/getting-started.md) · [评估报告说明](docs/features/user-report-template.md) · [微信小程序](wechat/README.md) · [全部文档](docs/README.md)
 
 ## Windows 完整运行包
 
@@ -36,9 +36,29 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\restore-windows-releas
 |---|---|
 | 用户端 | 在已配置的 Windows 电脑运行 [Open-NormalMode.cmd](Open-NormalMode.cmd)，打开 [本机登录页](http://127.0.0.1:51078/login) |
 | 管理员端 | 运行 [Open-ServerReports.cmd](Open-ServerReports.cmd)，通过受限 SSH 隧道打开 [管理员登录页](http://127.0.0.1:53111/login) |
+| 微信小程序 | 使用微信开发者工具导入 [wechat/mini](wechat/mini)，参阅[联调说明](wechat/README.md) |
 | 公开心理自评 | 访问 [独立心理自评站](http://8.134.12.11/psych-test/) 或扫描评估报告第 09 区的二维码 |
 
 当前云服务器为 `8.134.12.11`。公网 HTTP 只提供独立自评站。管理员网页、报告 API 和 PostgreSQL 使用各自的受限入口。账号、连接配置和授权接入包按[新服务器部署记录](docs/operations/fresh-server-2026-12-08.md)交付。
+
+## 微信小程序管理员端
+
+当前为开发联调版，源码位于 [wechat](wechat/README.md)。请从仓库获取此模块，2026-12-22 的 Windows 发行包早于小程序提交。
+
+使用已授权的报告管理员账号登录，选择「正式记录」或「测试记录」，按用户名搜索学生。可切换已归档会话，查看本次、近三天或近七天的报告并导出 PDF。待联系提醒需人工核实，确认跟进后会同步到网页管理员端。
+
+### 电脑重启后如何恢复
+
+1. 按[联调说明](wechat/README.md)恢复管理端和 PDF 服务的 SSH 转发，保持连接窗口打开。
+2. 在仓库的 wechat 目录执行 `node live.cjs`，保持运行。微信开发者工具导入 [wechat/mini](wechat/mini)，点击「编译」。
+3. 手机预览还需在同一 Wi-Fi 下启动手机联调服务。电脑或手机地址变化时，按联调说明更新地址、重新初始化并扫码。
+
+| 现象 | 先检查 |
+|---|---|
+| 模拟器登录提示连接被拒绝 | 打开[本机报告服务状态页](http://127.0.0.1:51922/health)。打不开时先启动 live.cjs |
+| 状态页正常，登录或学生列表返回 502 | 检查管理端转发端口 53111 和服务器连接 |
+| 可以登录但云端 PDF 导出失败 | 检查 PDF 转发端口 53223 和云端渲染服务 |
+| 模拟器可用，手机连接失败 | 检查手机联调服务 51924，以及 DEMO_PC 和 DEMO_PHONE 是否与当前地址一致 |
 
 ## 语音陪伴与量表
 
@@ -84,6 +104,7 @@ cd psychological-care-robot
 |---|---|
 | `backend/` | FastAPI、语音与报告逻辑、分析 worker 和测试 |
 | `frontend/` | Next.js 用户端、管理员端和打印模板 |
+| [wechat/](wechat/README.md) | 微信管理员小程序、联调服务和 PDF 导出配置 |
 | `public-psych-test/` | 独立静态心理自评站及计分测试 |
 | `device/` | 终端适配 |
 | `deploy/` | 服务配置、部署脚本和数据库迁移 |
